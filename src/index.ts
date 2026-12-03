@@ -3495,7 +3495,11 @@ export default class McpServer {
                     'one answer is read in parts: set `offset` to 0, and while the result has `truncated: true`, ' +
                     'call again with `offset` set to the returned `nextOffset`. `size` is the source size in bytes.',
                 inputSchema: {
-                    id: z.string().describe('Script id, e.g. "script.js.common.lights" or "common.lights"'),
+                    id: z.string().describe(
+                        'Script id, e.g. "script.js.common.lights" or "common.lights". A full id like ' +
+                            '`script.js.MyScript` addresses the root folder; a bare name without folder ' +
+                            'defaults to the `common` folder.',
+                    ),
                     offset: z
                         .number()
                         .int()
@@ -3944,6 +3948,9 @@ export default class McpServer {
                 .enum(['Javascript/js', 'TypeScript/ts'])
                 .optional()
                 .describe('Script language (default "Javascript/js")');
+            const scriptIdHint =
+                'A full id like `script.js.MyScript` addresses the root folder; a bare name without folder ' +
+                'defaults to the `common` folder.';
 
             server.registerTool(
                 'set_script',
@@ -3964,7 +3971,9 @@ export default class McpServer {
                         'found in `check`, the new `ts` and, for an existing script, the replaced `source`, `name` ' +
                         'and `enabled` in `previous` (a large source as a download link).',
                     inputSchema: {
-                        id: z.string().describe('Script id, e.g. "common.lights" (folder "common") or "lights"'),
+                        id: z.string().describe(
+                            `Script id, e.g. "common.lights" (folder "common") or "lights". ${scriptIdHint}`,
+                        ),
                         source: z.string().describe('The complete source code'),
                         engineType: engineTypeSchema,
                         name: z.string().optional().describe('Display name (default: last part of the id)'),
@@ -4015,7 +4024,7 @@ export default class McpServer {
                     },
                     description: 'Start (enabled=true) or stop (enabled=false) a script of the javascript adapter',
                     inputSchema: {
-                        id: z.string().describe('Script id, e.g. "script.js.common.lights"'),
+                        id: z.string().describe(`Script id, e.g. "script.js.common.lights". ${scriptIdHint}`),
                         enabled: z.boolean(),
                     },
                 },
@@ -4039,7 +4048,9 @@ export default class McpServer {
                         openWorldHint: false,
                     },
                     description: 'Delete a script of the javascript adapter',
-                    inputSchema: { id: z.string().describe('Script id, e.g. "script.js.common.lights"') },
+                    inputSchema: {
+                        id: z.string().describe(`Script id, e.g. "script.js.common.lights". ${scriptIdHint}`),
+                    },
                 },
                 async ({ id }) => {
                     try {
@@ -7061,11 +7072,14 @@ export default class McpServer {
 
     /**
      * Normalize a script id: `script.js.common.lights`, `common.lights` or `lights` (folder `common`).
+     * A full id like `script.js.lights` addresses the root folder.
      * Every segment is reduced to the characters the javascript editor uses for ids.
      */
     private static scriptId(id: string): string {
-        let path = id.trim().replace(/^script\.js\./, '');
-        if (!path.includes('.')) {
+        const trimmed = id.trim();
+        const isFullId = /^script\.js\./.test(trimmed);
+        let path = trimmed.replace(/^script\.js\./, '');
+        if (!isFullId && !path.includes('.')) {
             path = `common.${path}`;
         }
         const segments = path.split('.').map(segment => segment.trim().replace(/[^\p{L}\p{N}_-]/gu, '_'));
