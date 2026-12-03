@@ -7077,7 +7077,7 @@ export default class McpServer {
      */
     private static scriptId(id: string): string {
         const trimmed = id.trim();
-        const isFullId = /^script\.js\./.test(trimmed);
+        const isFullId = trimmed.startsWith('script.js.');
         let path = trimmed.replace(/^script\.js\./, '');
         if (!isFullId && !path.includes('.')) {
             path = `common.${path}`;
