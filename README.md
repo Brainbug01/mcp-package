@@ -367,7 +367,7 @@ client calls it and its result is verified:
     Placeholder for the next version (at the beginning of the line):
     ### **WORK IN PROGRESS**
 -->
-### **WORK IN PROGRESS**
+### 1.11.1 (2026-12-12)
 * (@GermanBluefox) For the Claude connector directory: every tool also has its title in `annotations.title`, state values and the `send_to` message declare their types, and the file tools link the documentation of the file storage
 
 ### 1.11.0 (2026-12-05)
