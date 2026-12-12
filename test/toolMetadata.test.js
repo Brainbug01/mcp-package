@@ -159,6 +159,21 @@ describe('tool metadata', () => {
         }
     });
 
+    it('repeats the title in annotations.title, where the Claude connector directory reads it', () => {
+        for (const tool of tools) {
+            assert.equal(tool.annotations?.title, tool.title, `${tool.name}: annotations.title differs from title`);
+        }
+    });
+
+    it('declares a type for every top-level argument, as the Claude connector directory requires', () => {
+        for (const tool of tools) {
+            for (const [name, schema] of Object.entries(tool.inputSchema.properties || {})) {
+                const typed = !!schema.type || (Array.isArray(schema.anyOf) && schema.anyOf.every(item => item.type));
+                assert.ok(typed, `${tool.name}.${name}: no type - do not use z.any()`);
+            }
+        }
+    });
+
     it('declares an object input schema for every tool', () => {
         for (const tool of tools) {
             assert.ok(tool.inputSchema, `${tool.name}: no inputSchema`);

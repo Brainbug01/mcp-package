@@ -136,6 +136,13 @@ const TOOL_RIGHTS: Record<string, (rights: Rights) => boolean> = {
     run_script: sendTo,
     send_to: sendTo,
 };
+/**
+ * Schema of a state value: ioBroker stores only these types, objects and arrays are written as a JSON string.
+ * An explicit type is required by the Claude connector directory (z.any() advertises a parameter without type).
+ */
+const stateValueSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
+/** Where the file storage that the file tools work on is documented. */
+const FILE_STORAGE_DOCS = ' Paths address the ioBroker file storage: https://www.iobroker.com/docs/dev/filestorage.md';
 /** Default time `wait_for_state` waits (seconds). */
 const DEFAULT_WAIT_TIMEOUT = 30;
 /** Longest wait of `wait_for_state` and `set_state` (seconds): many MCP clients give up on a call after 60 s. */
@@ -1580,9 +1587,13 @@ export default class McpServer {
         this.registeredTools.set(server, tools);
         (server as unknown as { registerTool: unknown }).registerTool = (
             name: string,
-            config: { annotations?: { readOnlyHint?: boolean } },
+            config: { title?: string; annotations?: { title?: string; readOnlyHint?: boolean } },
             handler: Handler,
         ): RegisteredTool => {
+            // The Claude connector directory reads the display name from annotations.title
+            if (config?.title && !config.annotations?.title) {
+                config.annotations = { ...config.annotations, title: config.title };
+            }
             const tool = register(name, config, async (...params) => {
                 // Tools with an input schema get (args, extra), the others only (extra)
                 const call = `${name}(${McpServer.describeArgs(name, params.length > 1 ? params[0] : undefined)})`;
@@ -1790,8 +1801,7 @@ export default class McpServer {
                     `The state is read every ${STATE_POLL_INTERVAL} ms, so a value that lasts shorter can be missed.`,
                 inputSchema: {
                     id: z.string().describe('State ID'),
-                    value: z
-                        .any()
+                    value: stateValueSchema
                         .optional()
                         .describe('Expected value (coerced to the state type); omit it to wait for the next update'),
                     ack: z
@@ -1905,7 +1915,9 @@ export default class McpServer {
                         'device limits it.',
                     inputSchema: {
                         id: z.string().describe('State ID'),
-                        value: z.any().describe('New value (type depends on the state)'),
+                        value: stateValueSchema.describe(
+                            'New value (type depends on the state; objects and arrays as JSON string)',
+                        ),
                         options: z
                             // `.default()` is fine here because it sits inside a nested z.object():
                             // only the top-level fields of an inputSchema are re-wrapped by the SDK
@@ -1983,7 +1995,9 @@ export default class McpServer {
                             .array(
                                 z.object({
                                     id: z.string().describe('State ID'),
-                                    value: z.any().describe('New value (type depends on the state)'),
+                                    value: stateValueSchema.describe(
+                                        'New value (type depends on the state; objects and arrays as JSON string)',
+                                    ),
                                     ack: z.boolean().optional().describe('Acknowledge flag (default false)'),
                                 }),
                             )
@@ -2460,12 +2474,14 @@ export default class McpServer {
                 title: 'Read a file',
                 annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
                 description:
-                    'Read a file from an adapter file storage, e.g. "vis-2.0/main/vis-views.json". ' +
+                    `Read a file from an adapter file storage, e.g. "vis-2.0/main/vis-views.json". ` +
                     `At most \`length\` bytes (default ${DEFAULT_MAX_READ_BYTES}) are returned per call; ` +
-                    'large files are read in chunks: when the result has `truncated: true`, call again with ' +
-                    '`offset` set to the returned `nextOffset` until `truncated` is false. ' +
-                    '`size` is the total file size in bytes. If you can run shell commands (e.g. Claude Code), ' +
-                    'set `download: true` instead to get a link to the whole file, which you fetch with curl.',
+                    `large files are read in chunks: when the result has \`truncated: true\`, call again with ` +
+                    `\`offset\` set to the returned \`nextOffset\` until \`truncated\` is false. ` +
+                    `\`size\` is the total file size in bytes. If you can run shell commands (e.g. Claude Code), ` +
+                    `set \`download: true\` instead to get a link to the whole file, which you fetch with curl.${
+                        FILE_STORAGE_DOCS
+                    }`,
                 inputSchema: {
                     path: z.string().describe('Path as "<adapter>/<dir>/<file>"'),
                     base64: z.boolean().optional().describe('Return binary content base64-encoded'),
@@ -2522,7 +2538,9 @@ export default class McpServer {
             {
                 title: 'List a directory',
                 annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-                description: 'List a directory in an adapter file storage, e.g. "vis-2.0/main" or "0_userdata.0"',
+                description: `List a directory in an adapter file storage, e.g. "vis-2.0/main" or "0_userdata.0".${
+                    FILE_STORAGE_DOCS
+                }`,
                 inputSchema: { path: z.string().describe('Path as "<adapter>[/<dir>]"'), offset: offsetSchema },
             },
             async ({ path, offset }) => {
@@ -2541,7 +2559,7 @@ export default class McpServer {
             {
                 title: 'Check whether a file exists',
                 annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-                description: 'Check whether a file exists in an adapter file storage',
+                description: `Check whether a file exists in an adapter file storage.${FILE_STORAGE_DOCS}`,
                 inputSchema: { path: z.string().describe('Path as "<adapter>/<dir>/<file>"') },
             },
             async ({ path }) => {
@@ -2735,7 +2753,7 @@ export default class McpServer {
                         min: z.number().optional(),
                         max: z.number().optional(),
                         step: z.number().optional(),
-                        def: z.any().optional().describe('Initial value (written with ack=true)'),
+                        def: stateValueSchema.optional().describe('Initial value (written with ack=true)'),
                         desc: z.string().optional().describe('Description'),
                     },
                 },
@@ -2768,7 +2786,7 @@ export default class McpServer {
                             .array(
                                 z.object({
                                     id: z.string().describe('State ID to set'),
-                                    value: z.any().describe('Value applied when the scene is activated'),
+                                    value: stateValueSchema.describe('Value applied when the scene is activated'),
                                 }),
                             )
                             .describe('State/value pairs that define the scene'),
@@ -2829,9 +2847,9 @@ export default class McpServer {
                         openWorldHint: false,
                     },
                     description:
-                        'Write a file to an adapter file storage, e.g. "vis-2.0/main/vis-views.json". Give the ' +
-                        'content, or - for a large file, if you can run shell commands - upload it with ' +
-                        'prepare_upload and give its upload_id.',
+                        `Write a file to an adapter file storage, e.g. "vis-2.0/main/vis-views.json". Give the ` +
+                        `content, or - for a large file, if you can run shell commands - upload it with ` +
+                        `prepare_upload and give its upload_id.${FILE_STORAGE_DOCS}`,
                     inputSchema: {
                         path: z.string().describe('Path as "<adapter>/<dir>/<file>"'),
                         content: z.string().optional().describe('File content (UTF-8, or base64 when base64=true)'),
@@ -2871,7 +2889,7 @@ export default class McpServer {
                         idempotentHint: true,
                         openWorldHint: false,
                     },
-                    description: 'Delete a file from an adapter file storage',
+                    description: `Delete a file from an adapter file storage.${FILE_STORAGE_DOCS}`,
                     inputSchema: { path: z.string().describe('Path as "<adapter>/<dir>/<file>"') },
                 },
                 async ({ path }) => {
@@ -2896,8 +2914,8 @@ export default class McpServer {
                         openWorldHint: false,
                     },
                     description:
-                        'Rename or move a file/directory within the same adapter file storage, ' +
-                        'e.g. "vis-2.0/main/a.json" -> "vis-2.0/backup/a.json"',
+                        `Rename or move a file/directory within the same adapter file storage, ` +
+                        `e.g. "vis-2.0/main/a.json" -> "vis-2.0/backup/a.json".${FILE_STORAGE_DOCS}`,
                     inputSchema: {
                         path: z.string().describe('Current path as "<adapter>/<dir>/<file>"'),
                         new_path: z.string().describe('New path as "<adapter>/<dir>/<file>" (same adapter)'),
@@ -2923,7 +2941,9 @@ export default class McpServer {
                         idempotentHint: true,
                         openWorldHint: false,
                     },
-                    description: 'Create a directory in an adapter file storage, e.g. "0_userdata.0/my-folder"',
+                    description: `Create a directory in an adapter file storage, e.g. "0_userdata.0/my-folder".${
+                        FILE_STORAGE_DOCS
+                    }`,
                     inputSchema: { path: z.string().describe('Path as "<adapter>/<dir>"') },
                 },
                 async ({ path }) => {
@@ -3583,7 +3603,10 @@ export default class McpServer {
                     inputSchema: {
                         instance: z.string().describe('Instance, e.g. "telegram.0"'),
                         command: z.string().describe('Command, e.g. "send"'),
-                        message: z.any().optional().describe('Message payload (object or string)'),
+                        message: z
+                            .union([z.looseObject({}), z.string()])
+                            .optional()
+                            .describe('Message payload (object or string)'),
                         timeout: z
                             .number()
                             .int()
