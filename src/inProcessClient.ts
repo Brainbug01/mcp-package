@@ -88,6 +88,8 @@ export interface InProcessMcpOptions {
     sendToAllowlist?: string;
     /** Ask the user before dangerous actions if the client supports elicitation (default: true). */
     confirmDangerous?: boolean;
+    /** Notes of the administrator about the installation, offered as prompt and resource (default: none). */
+    installationNotes?: string;
     /** Name reported to the server by the embedded client. */
     clientName?: string;
     /** Version reported to the server by the embedded client. */
