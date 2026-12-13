@@ -1634,6 +1634,94 @@ describe('scripts', () => {
         assert.equal(data.previous.sourceOmitted, true);
     });
 
+    it('check_script checks the syntax of a JavaScript itself if the javascript adapter cannot check', async () => {
+        const valid = await callOk(ctx.mcp, 'check_script', { source: 'const a = 1;\nawait wait(1);\nlog(a);' });
+        assert.deepEqual(valid, {
+            checked: true,
+            checkedBy: 'mcp',
+            engineType: 'Javascript/js',
+            ok: true,
+            wouldRun: true,
+            problems: [],
+        });
+
+        const invalid = await callOk(ctx.mcp, 'check_script', { source: 'const a = 1;\nlog(a +);' });
+        assert.equal(invalid.ok, false);
+        assert.equal(invalid.problems.length, 1);
+        assert.equal(invalid.problems[0].line, 2);
+        assert.equal(invalid.problems[0].column, 8);
+        assert.equal(invalid.problems[0].sourceLine, 'log(a +);');
+
+        const unclosed = await callOk(ctx.mcp, 'check_script', { source: 'if (a) {\n    log(1);' });
+        assert.equal(unclosed.problems[0].line, 2);
+        assert.match(unclosed.problems[0].message, /not closed/);
+
+        const typescript = await callOk(ctx.mcp, 'check_script', {
+            source: 'const a: number = 1;',
+            engineType: 'TypeScript/ts',
+        });
+        assert.equal(typescript.checked, false);
+        assert.match(typescript.reason, /checkScript/);
+        assert.deepEqual(ctx.messages.sent, [], 'asked an instance that does not announce help');
+    });
+
+    it('check_script uses checkScript of the javascript adapter if its help names it', async () => {
+        ctx.objects['system.adapter.javascript.0'].common.supportedMessages = { help: true };
+        ctx.messages.commands = ['execute'];
+        const old = await callOk(ctx.mcp, 'check_script', { source: 'log(1);' });
+        assert.equal(old.checkedBy, 'mcp');
+
+        ctx.messages.commands = ['execute', 'checkScript'];
+        ctx.messages.checkScriptAnswer = {
+            ok: false,
+            engineType: 'TypeScript/ts',
+            wouldRun: false,
+            problems: [
+                {
+                    severity: 'error',
+                    line: 1,
+                    column: 7,
+                    message: 'not assignable',
+                    sourceLine: 'const b: string = 1;',
+                },
+            ],
+        };
+        const data = await callOk(ctx.mcp, 'check_script', {
+            source: 'const b: string = 1;',
+            engineType: 'TypeScript/ts',
+        });
+        assert.equal(data.checked, true);
+        assert.equal(data.checkedBy, 'javascript.0');
+        assert.equal(data.ok, false);
+        assert.equal(data.problems[0].message, 'not assignable');
+        const sent = ctx.messages.sent.filter(one => one.command === 'checkScript');
+        assert.deepEqual(sent[0].message, { source: 'const b: string = 1;', engineType: 'TypeScript/ts' });
+        assert.equal(sent[0].instance, 'javascript.0');
+    });
+
+    it('set_script does not save a script with errors unless forced', async () => {
+        const refused = await call(ctx.mcp, 'set_script', { id: 'common.lights', source: 'log("off";' });
+        assert.equal(refused.isError, true);
+        assert.match(refused.json.error, /not saved.*line 1, column \d+.*force=true/);
+        assert.equal(ctx.objects['script.js.common.lights'].common.source, 'log("on");');
+        assert.equal(ctx.objects['script.js.broken'], undefined);
+
+        const forced = await callOk(ctx.mcp, 'set_script', { id: 'common.lights', source: 'log("off";', force: true });
+        assert.equal(forced.check.ok, false);
+        assert.equal(ctx.objects['script.js.common.lights'].common.source, 'log("off";');
+    });
+
+    it('set_script saves a TypeScript it cannot check and says so', async () => {
+        const data = await callOk(ctx.mcp, 'set_script', {
+            id: 'common.typed',
+            source: 'const a: number = 1;',
+            engineType: 'TypeScript/ts',
+        });
+        assert.equal(data.created, true);
+        assert.equal(data.check.checked, false);
+        assert.equal(ctx.objects['script.js.common.typed'].common.engineType, 'TypeScript/ts');
+    });
+
     it('enable_script and delete_script', async () => {
         await callOk(ctx.mcp, 'enable_script', { id: 'common.lights', enabled: false });
         assert.equal(ctx.objects['script.js.common.lights'].common.enabled, false);
