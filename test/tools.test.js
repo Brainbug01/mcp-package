@@ -1269,7 +1269,56 @@ describe('adapter management', () => {
 
     it('list_adapter_updates compares the installed with the repository version', async () => {
         const data = await callOk(ctx.mcp, 'list_adapter_updates', {});
-        assert.deepEqual(data.updates, [{ name: 'hue', installed: '3.8.0', available: '3.9.0', title: 'Philips Hue' }]);
+        assert.deepEqual(data.updates, [
+            { name: 'hue', installed: '3.8.0', available: '3.9.0', title: 'Philips Hue', news: [], newsComplete: false },
+        ]);
+    });
+
+    it('list_adapter_updates returns the release notes in between and the requirements', async () => {
+        const hue = ctx.objects['system.repositories'].native.repositories.stable.json.hue;
+        hue.version = '3.10.1';
+        hue.node = '>=22';
+        hue.dependencies = [{ 'js-controller': '>=6.0.11' }];
+        hue.globalDependencies = [{ admin: '>=7.7.22' }, 'backitup'];
+        hue.news = {
+            '3.10.1': { en: 'Fixed the reconnect', de: 'Neuverbindung repariert' },
+            '3.10.0-beta.1': 'Beta of the new API',
+            '3.9.0': { en: 'Groups' },
+            '3.8.0': { en: 'Scenes' },
+            '3.7.0': { en: 'Old' },
+        };
+        const data = await callOk(ctx.mcp, 'list_adapter_updates', {});
+        assert.deepEqual(data.updates, [
+            {
+                name: 'hue',
+                installed: '3.8.0',
+                available: '3.10.1',
+                title: 'Philips Hue',
+                requires: { node: '>=22', 'js-controller': '>=6.0.11', admin: '>=7.7.22', backitup: '*' },
+                news: [
+                    { version: '3.10.1', text: 'Fixed the reconnect' },
+                    { version: '3.10.0-beta.1', text: 'Beta of the new API' },
+                    { version: '3.9.0', text: 'Groups' },
+                ],
+                newsComplete: true,
+            },
+        ]);
+
+        const german = await callOk(ctx.mcp, 'list_adapter_updates', { language: 'de' });
+        assert.equal(german.updates[0].news[0].text, 'Neuverbindung repariert');
+        assert.equal(german.updates[0].news[2].text, 'Groups');
+
+        const short = await callOk(ctx.mcp, 'list_adapter_updates', { news: false });
+        assert.equal(short.updates[0].news, undefined);
+        assert.equal(short.updates[0].newsComplete, undefined);
+        assert.deepEqual(short.updates[0].requires.node, '>=22');
+    });
+
+    it('list_adapter_updates filters by adapter', async () => {
+        assert.equal((await callOk(ctx.mcp, 'list_adapter_updates', { adapter: 'hue' })).updates.length, 1);
+        assert.deepEqual((await callOk(ctx.mcp, 'list_adapter_updates', { adapter: 'admin' })).updates, []);
+        const invalid = await call(ctx.mcp, 'list_adapter_updates', { adapter: 'hue; rm' });
+        assert.equal(invalid.isError, true);
     });
 
     it('add_instance runs "iobroker add" on the host', async () => {

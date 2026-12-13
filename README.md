@@ -230,7 +230,7 @@ Point your MCP client at:
 | `get_logs`                  | Retrieve recent ioBroker log lines; optional filters by `level` (error/warn/info/debug), source `adapter`, start time (`from_ts`) and `search` in the message (text, or `/regex/flags`); `logFile` tells the time of the newest line and the file size                                                            |
 | `write_log`                 | Write a message to the ioBroker log                                                                                                                                                                                                                  |
 | `system_info`               | Get system and js-controller information                                                                                                                                                                                                             |
-| `list_adapter_updates`      | List installed adapters that have a newer version in the active repository                                                                                                                                                                           |
+| `list_adapter_updates`      | List installed adapters that have a newer version in the active repository, with the release notes of the versions in between and the requirements (Node.js, js-controller, adapters); optional `adapter`, `news`, `language`, `offset`              |
 | `list_notifications`        | List the system notifications of the hosts (the bell in admin): disk space, crashed adapters, ...                                                                                                                                                    |
 | `list_scripts`              | List the scripts of the javascript adapter (without source)                                                                                                                                                                                          |
 | `get_script`                | Read a script including its source; a long source is read in parts via `offset`/`length` — the result carries `size`, `truncated` and `nextOffset`                                                                                                      |
@@ -367,6 +367,9 @@ client calls it and its result is verified:
     Placeholder for the next version (at the beginning of the line):
     ### **WORK IN PROGRESS**
 -->
+### **WORK IN PROGRESS**
+* (@GermanBluefox) `list_adapter_updates` returns the release notes of the versions between the installed and the available one and what the available version requires (Node.js, js-controller, other adapters), with the new options `adapter`, `news`, `language` and `offset` (#38)
+
 ### 1.11.2 (2026-12-13)
 * (@GermanBluefox) Tool descriptions only describe the tools: no more instructions to the model (`ping_host`) and no curl commands (`read_file`, `prepare_upload`), as the Claude connector directory requires
 
