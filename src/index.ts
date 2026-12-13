@@ -717,6 +717,11 @@ export default class McpServer {
                 .map(name => String(name).trim())
                 .filter(Boolean),
         );
+        for (const [name, offered] of Object.entries(this.config.tools || {})) {
+            if (offered === false) {
+                this.disabledTools.add(name);
+            }
+        }
         if (this.disabledTools.size) {
             adapter.log.debug(`MCP tools turned off in the settings: ${[...this.disabledTools].join(', ')}`);
         }

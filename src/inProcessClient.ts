@@ -94,6 +94,8 @@ export interface InProcessMcpOptions {
     readOnly?: boolean;
     /** Tools not to offer, by name: a list, or names separated by commas or spaces (default: none). */
     disabledTools?: string | string[];
+    /** Tools by name, `false` turns one off, e.g. `{ set_states: false }` (default: all offered). */
+    tools?: Record<string, boolean>;
     /** Name reported to the server by the embedded client. */
     clientName?: string;
     /** Version reported to the server by the embedded client. */

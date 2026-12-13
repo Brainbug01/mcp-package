@@ -287,6 +287,19 @@ describe('tool metadata', () => {
         } finally {
             await list.close();
         }
+
+        // the switches of a settings dialog: false turns a tool off, true and unnamed tools stay
+        const { mcp: switches } = await startMcp({
+            tools: { get_logs: false, set_state: true },
+            disabledTools: 'write_log',
+        });
+        try {
+            const names = (await switches.listTools()).map(tool => tool.name);
+            assert.ok(!names.includes('get_logs') && !names.includes('write_log'), 'both settings apply');
+            assert.ok(names.includes('set_state') && names.includes('get_states'));
+        } finally {
+            await switches.close();
+        }
     });
 
     it('offers only the reading tools in read-only mode, whatever the other toggles allow', async () => {

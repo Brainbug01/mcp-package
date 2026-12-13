@@ -71,6 +71,11 @@ export interface McpConfig {
      * Empty (default): every tool the other toggles allow.
      */
     disabledTools?: string | string[];
+    /**
+     * Tools by name, `false` turns one off (like {@link disabledTools}), e.g. `{ "set_states": false }`; a tool not
+     * named is offered. The form of a list of switches in a settings dialog.
+     */
+    tools?: Record<string, boolean>;
     certPublic: string;
     certPrivate: string;
     certChained: string;
@@ -94,6 +99,7 @@ export type McpPermissions = Pick<
     | 'transferLinks'
     | 'readOnly'
     | 'disabledTools'
+    | 'tools'
 >;
 
 /** All keys of {@link McpPermissions}. */
@@ -110,4 +116,5 @@ export const PERMISSION_KEYS: (keyof McpPermissions)[] = [
     'transferLinks',
     'readOnly',
     'disabledTools',
+    'tools',
 ];
