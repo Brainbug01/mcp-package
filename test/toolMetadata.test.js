@@ -174,6 +174,16 @@ describe('tool metadata', () => {
         }
     });
 
+    it('describes what a tool does without addressing the model, as the Claude connector directory requires', () => {
+        for (const tool of tools) {
+            assert.doesNotMatch(
+                tool.description,
+                /\byou\b|\byour\b|\brelay\b|\bcurl\b/i,
+                `${tool.name}: the description gives instructions instead of describing the tool`,
+            );
+        }
+    });
+
     it('declares an object input schema for every tool', () => {
         for (const tool of tools) {
             assert.ok(tool.inputSchema, `${tool.name}: no inputSchema`);

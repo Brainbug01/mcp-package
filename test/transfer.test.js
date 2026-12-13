@@ -88,6 +88,9 @@ async function startHttp(config = {}) {
         async listTools() {
             return (await request('tools/list', {})).tools.map(tool => tool.name);
         },
+        async toolDefinitions() {
+            return (await request('tools/list', {})).tools;
+        },
         call: (name, args) => callTool(request, name, args),
         /** Open a session of the given user and return its `call` function. */
         async sessionOf(user) {
@@ -153,6 +156,12 @@ describe('download and upload links', () => {
         assert.equal(json.too_large, true);
         const result = await (await fetch(json.download_url)).json();
         assert.equal(result.data.object.native.blob.length, 2_000_000);
+    });
+
+    it('describes prepare_upload without addressing the model', async () => {
+        const tool = (await ctx.toolDefinitions()).find(item => item.name === 'prepare_upload');
+        assert.ok(tool, 'prepare_upload is not offered');
+        assert.doesNotMatch(tool.description, /\byou\b|\byour\b|\brelay\b|\bcurl\b/i);
     });
 
     it('answers unknown links with 404', async () => {

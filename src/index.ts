@@ -2075,8 +2075,8 @@ export default class McpServer {
                     'just the host). `host` may be an IP or hostname. Returns the overall `reachable` verdict, ' +
                     'ICMP reachability/latency and, when requested, whether the TCP port is open. If the `ping` ' +
                     'command is NOT installed on the ioBroker host, ICMP is skipped (icmp.unavailable=true), ' +
-                    'reachability is determined via a TCP fallback instead, and the result carries a `note`/' +
-                    '`recommendation` with the exact command to install ping — relay that recommendation to the user.',
+                    'reachability is determined via a TCP fallback instead, and the result carries a `note` and a ' +
+                    '`recommendation` with the exact command to install ping.',
                 inputSchema: {
                     host: z.string(),
                     port: z.number().int().min(1).max(65535).optional(),
@@ -2478,10 +2478,8 @@ export default class McpServer {
                     `At most \`length\` bytes (default ${DEFAULT_MAX_READ_BYTES}) are returned per call; ` +
                     `large files are read in chunks: when the result has \`truncated: true\`, call again with ` +
                     `\`offset\` set to the returned \`nextOffset\` until \`truncated\` is false. ` +
-                    `\`size\` is the total file size in bytes. If you can run shell commands (e.g. Claude Code), ` +
-                    `set \`download: true\` instead to get a link to the whole file, which you fetch with curl.${
-                        FILE_STORAGE_DOCS
-                    }`,
+                    `\`size\` is the total file size in bytes. With \`download: true\` the result is a link to the whole ` +
+                    `file instead, for clients that can download it themselves (e.g. Claude Code).${FILE_STORAGE_DOCS}`,
                 inputSchema: {
                     path: z.string().describe('Path as "<adapter>/<dir>/<file>"'),
                     base64: z.boolean().optional().describe('Return binary content base64-encoded'),
@@ -2847,9 +2845,9 @@ export default class McpServer {
                         openWorldHint: false,
                     },
                     description:
-                        `Write a file to an adapter file storage, e.g. "vis-2.0/main/vis-views.json". Give the ` +
-                        `content, or - for a large file, if you can run shell commands - upload it with ` +
-                        `prepare_upload and give its upload_id.${FILE_STORAGE_DOCS}`,
+                        `Write a file to an adapter file storage, e.g. "vis-2.0/main/vis-views.json". The content is ` +
+                        `given directly or, for a large file, as the upload_id of a file uploaded via ` +
+                        `prepare_upload.${FILE_STORAGE_DOCS}`,
                     inputSchema: {
                         path: z.string().describe('Path as "<adapter>/<dir>/<file>"'),
                         content: z.string().optional().describe('File content (UTF-8, or base64 when base64=true)'),
@@ -3346,9 +3344,9 @@ export default class McpServer {
                     },
                     description:
                         'Get a one-time link to upload a file that is too large for a tool argument, e.g. a .tgz ' +
-                        'for install_package or a big file for write_file. Only useful if you can run shell ' +
-                        'commands (e.g. Claude Code): upload the local file with `curl -T <file> "<url>"`, then ' +
-                        `pass the returned upload_id to install_package or write_file. Valid for ${TRANSFER_TTL / 60_000} minutes, ` +
+                        'for install_package or a big file for write_file, for clients that can send local files ' +
+                        '(e.g. Claude Code). The file is sent to the link with an HTTP PUT; the returned upload_id ' +
+                        `is then accepted by install_package and write_file. Valid for ${TRANSFER_TTL / 60_000} minutes, ` +
                         `up to ${MAX_UPLOAD_BYTES / 1024 / 1024} MB.`,
                     inputSchema: {
                         name: z.string().describe('File name, e.g. "iobroker.hue-3.9.1.tgz"'),
@@ -3396,7 +3394,7 @@ export default class McpServer {
                         '("ioBroker/ioBroker.hue#main" or https URL), an https URL of a .tgz or a .tgz path on the ' +
                         'target host; `file_path` - a .tgz in the ioBroker file storage ("0_userdata.0/x.tgz"); or ' +
                         '`file_name` + `file_content` - a small .tgz as base64; or `upload_id` - a .tgz uploaded ' +
-                        'via prepare_upload (for large files, if you can run shell commands). Waits until the installation is ' +
+                        'via prepare_upload (for large files). Waits until the installation is ' +
                         'finished (or `timeout`), returns the exit code and the last output lines. Enabled instances ' +
                         'of the adapter are restarted afterwards; no new instance is created. `instances` tells for ' +
                         'each restarted instance whether it came up again (alive) within `start_timeout` and its ' +
