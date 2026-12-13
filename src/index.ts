@@ -582,6 +582,8 @@ export default class McpServer {
     private readonly subscriptionCounts: Record<string, number> = {};
     /** Recent log lines kept for `ioblog://` resource reads (filled while there are log subscribers). */
     private readonly logBuffer: ioBroker.LogMessage[] = [];
+    /** Tools turned off in the settings (`disabledTools`) */
+    private readonly disabledTools: Set<string>;
     /** The tools of every server created by {@link createServer}, for {@link hideToolsWithoutRights}. */
     private readonly registeredTools = new WeakMap<McpSdkServer, Map<string, RegisteredTool>>();
     private config: McpConfig;
@@ -708,6 +710,16 @@ export default class McpServer {
             );
         }
         this.config.installationNotes = notes.slice(0, MAX_INSTALLATION_NOTES);
+        this.config.readOnly = this.config.readOnly === true;
+        const disabled = this.config.disabledTools;
+        this.disabledTools = new Set(
+            (Array.isArray(disabled) ? disabled : String(disabled || '').split(/[\s,;]+/))
+                .map(name => String(name).trim())
+                .filter(Boolean),
+        );
+        if (this.disabledTools.size) {
+            adapter.log.debug(`MCP tools turned off in the settings: ${[...this.disabledTools].join(', ')}`);
+        }
         if (!this.app) {
             this.linksUnavailableReason = 'Links need the HTTP server of MCP, they are not available in this mode';
         } else if (!this.config.transferLinks) {
@@ -1748,6 +1760,12 @@ export default class McpServer {
             // The Claude connector directory reads the display name from annotations.title
             if (config?.title && !config.annotations?.title) {
                 config.annotations = { ...config.annotations, title: config.title };
+            }
+            if (this.disabledTools.has(name) || (this.config.readOnly && config?.annotations?.readOnlyHint !== true)) {
+                // Turned off in the settings: removed again before the server is connected, so never offered
+                const removed = register(name, config, handler);
+                removed.remove();
+                return removed;
             }
             const tool = register(name, config, async (...params) => {
                 // Tools with an input schema get (args, extra), the others only (extra)

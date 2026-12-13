@@ -90,6 +90,10 @@ export interface InProcessMcpOptions {
     confirmDangerous?: boolean;
     /** Notes of the administrator about the installation, offered as prompt and resource (default: none). */
     installationNotes?: string;
+    /** Offer only the tools that read, whatever the other toggles allow (default: false). */
+    readOnly?: boolean;
+    /** Tools not to offer, by name: a list, or names separated by commas or spaces (default: none). */
+    disabledTools?: string | string[];
     /** Name reported to the server by the embedded client. */
     clientName?: string;
     /** Version reported to the server by the embedded client. */

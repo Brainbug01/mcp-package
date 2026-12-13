@@ -267,6 +267,42 @@ describe('tool metadata', () => {
         }
     });
 
+    it('does not offer the tools turned off in the settings', async () => {
+        const { mcp: limited } = await startMcp({ disabledTools: ' set_states,delete_object;; run_script ' });
+        try {
+            const names = (await limited.listTools()).map(tool => tool.name);
+            for (const name of ['set_states', 'delete_object', 'run_script']) {
+                assert.ok(!names.includes(name), `${name} is offered although turned off`);
+            }
+            assert.ok(names.includes('set_state') && names.includes('set_object'), 'other tools stay');
+            const result = await limited.callTool('set_states', { states: [{ id: 'hue.0.light.state', value: true }] });
+            assert.equal(result.isError, true);
+        } finally {
+            await limited.close();
+        }
+
+        const { mcp: list } = await startMcp({ disabledTools: ['get_logs'] });
+        try {
+            assert.ok(!(await list.listTools()).some(tool => tool.name === 'get_logs'));
+        } finally {
+            await list.close();
+        }
+    });
+
+    it('offers only the reading tools in read-only mode, whatever the other toggles allow', async () => {
+        const { mcp: readOnly } = await startMcp({ readOnly: true });
+        try {
+            const offered = await readOnly.listTools();
+            assert.deepEqual(
+                offered.map(tool => tool.name).sort(),
+                READ_ONLY_TOOLS.slice().sort(),
+                'read-only mode must offer exactly the reading tools',
+            );
+        } finally {
+            await readOnly.close();
+        }
+    });
+
     it('declares the state-writing tools destructive by default', () => {
         const byName = Object.fromEntries(tools.map(tool => [tool.name, tool]));
         for (const name of SET_STATE_TOOLS) {
