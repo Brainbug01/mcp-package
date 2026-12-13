@@ -2062,6 +2062,154 @@ describe('wait_for_state', () => {
     });
 });
 
+describe('diagnose', () => {
+    let ctx;
+
+    const state = (id, role, extra = {}) => ({
+        _id: id,
+        type: 'state',
+        common: { name: id, type: 'boolean', role, read: true, write: false, ...extra },
+        native: {},
+    });
+    const instance = (id, common) => ({ _id: `system.adapter.${id}`, type: 'instance', common, native: {} });
+
+    beforeEach(async () => {
+        ctx = await startMcp();
+        const { objects, states } = ctx;
+        const ts = Date.now();
+        // hue.0 is enabled but does not run, zigbee.0 runs without connection, deconz.0 is disabled
+        objects['system.adapter.hue.0'] = instance('hue.0', { name: 'hue', enabled: true, mode: 'daemon' });
+        objects['system.adapter.zigbee.0'] = instance('zigbee.0', { name: 'zigbee', enabled: true, mode: 'daemon' });
+        objects['system.adapter.deconz.0'] = instance('deconz.0', { name: 'deconz', enabled: false, mode: 'daemon' });
+        states['system.adapter.zigbee.0.alive'] = { val: true, ack: true, ts };
+        states['zigbee.0.info.connection'] = { val: false, ack: true, ts };
+        // a zigbee device that cannot be reached and has a low battery; a device of the disabled instance is ignored
+        objects['zigbee.0.00158d'] = {
+            _id: 'zigbee.0.00158d',
+            type: 'device',
+            common: { name: 'Kitchen sensor' },
+            native: {},
+        };
+        objects['zigbee.0.00158d.available'] = state('zigbee.0.00158d.available', 'indicator.reachable');
+        objects['zigbee.0.00158d.battery_low'] = state('zigbee.0.00158d.battery_low', 'indicator.maintenance.lowbat');
+        objects['deconz.0.lamp.reachable'] = state('deconz.0.lamp.reachable', 'indicator.maintenance.unreach');
+        states['zigbee.0.00158d.available'] = { val: false, ack: true, ts };
+        states['zigbee.0.00158d.battery_low'] = { val: true, ack: true, ts };
+        states['deconz.0.lamp.reachable'] = { val: true, ack: true, ts };
+        // a state about the instance, not a device: left to the instance check
+        objects['zigbee.0.info.ready'] = state('zigbee.0.info.ready', 'indicator.reachable');
+        states['zigbee.0.info.ready'] = { val: false, ack: true, ts };
+        // an alias to a deleted state
+        objects['alias.0.lamp'] = state('alias.0.lamp', 'switch', { alias: { id: 'hue.0.deleted' } });
+        // a script with an error, and one of a javascript instance that does not exist
+        objects['system.adapter.javascript.0'] = instance('javascript.0', { name: 'javascript', enabled: true });
+        states['system.adapter.javascript.0.alive'] = { val: true, ack: true, ts };
+        objects['script.js.broken'] = {
+            _id: 'script.js.broken',
+            type: 'script',
+            common: {
+                name: 'Broken',
+                enabled: true,
+                engine: 'system.adapter.javascript.0',
+                engineType: 'Javascript/js',
+                source: '',
+            },
+            native: {},
+        };
+        states['javascript.0.scriptProblem.broken'] = { val: true, ack: true, ts };
+        objects['script.js.lost'] = {
+            _id: 'script.js.lost',
+            type: 'script',
+            common: {
+                name: 'Lost',
+                enabled: true,
+                engine: 'system.adapter.javascript.1',
+                engineType: 'Javascript/js',
+                source: '',
+            },
+            native: {},
+        };
+        // a room with a deleted member, and settings of a deleted history instance
+        objects['enum.rooms.living_room'].common.members.push('hue.0.gone');
+        objects['hue.0.light.state'].common.custom = { 'history.0': { enabled: true } };
+        // the disk is almost full, the memory too
+        states['system.host.testhost.diskFree'] = { val: 1000, ack: true, ts };
+        states['system.host.testhost.diskSize'] = { val: 100000, ack: true, ts };
+        states['system.host.testhost.mem'] = { val: 95, ack: true, ts };
+        // an error in the log an hour ago (the other lines of the mock are older than a day)
+        ctx.hostLogs.splice(
+            ctx.hostLogs.length - 2,
+            0,
+            `${logTime(ts - 3_600_000)}  - error: hue.0 (1235) Bridge not found`,
+        );
+    });
+
+    afterEach(async () => {
+        await ctx.mcp.close();
+    });
+
+    it('finds the problems of the installation, errors first', async () => {
+        const data = await callOk(ctx.mcp, 'diagnose', {});
+        assert.ok(!data.checked.includes('orphans'), 'orphans are only checked when asked for');
+        assert.equal(data.failed, undefined, JSON.stringify(data.failed));
+        const found = data.findings.map(finding => `${finding.severity} ${finding.scope} ${finding.message}`);
+        const expected = [
+            'error instances hue.0 is enabled but does not run',
+            'warning instances zigbee.0 runs but is not connected to its device or service',
+            'warning devices Kitchen sensor (zigbee.0.00158d): cannot be reached',
+            'warning devices Kitchen sensor (zigbee.0.00158d): battery is low',
+            'error aliases The alias alias.0.lamp points to hue.0.deleted, which does not exist',
+            'error scripts The script "Broken" had an error, at its start or in a callback (see the log of javascript.0)',
+            'warning scripts The script "Lost" is enabled, but its instance javascript.1 does not run',
+            'warning enums "Living room" lists hue.0.gone, which does not exist',
+            'warning custom 1 object(s) have settings for history.0, which does not exist',
+            'warning hosts Only 1 % (1000 MB) of the disk of testhost are free',
+            'warning hosts testhost uses 95 % of its memory',
+            'info backup No backup adapter (backitup) is installed',
+            'error notifications Disk space low: Only 2 % left',
+            'warning logs hue.0 logged 1 error(s) in the last 24 hours',
+        ];
+        for (const line of expected) {
+            assert.ok(found.includes(line), `missing: ${line}\nfound:\n${found.join('\n')}`);
+        }
+        assert.equal(found.length, expected.length, `unexpected findings:\n${found.join('\n')}`);
+        assert.ok(!found.some(line => line.includes('deconz')), 'devices of disabled instances are ignored');
+        assert.deepEqual(data.summary, { error: 4, warning: 9, info: 1 });
+        const order = { error: 0, warning: 1, info: 2 };
+        const severities = data.findings.map(finding => order[finding.severity]);
+        assert.deepEqual(severities, severities.slice().sort(), 'sorted by severity');
+        assert.equal(data.findings.find(finding => finding.scope === 'logs').details, 'Bridge not found');
+    });
+
+    it('runs only the checks named in scope, the orphans too', async () => {
+        ctx.states['system.adapter.vis.0.alive'] = { val: false, ack: true, ts: 1_700_000_000_000 };
+        const data = await callOk(ctx.mcp, 'diagnose', { scope: ['aliases', 'orphans'] });
+        assert.deepEqual(data.checked, ['aliases', 'orphans']);
+        assert.deepEqual(
+            data.findings.map(finding => finding.scope),
+            ['aliases', 'orphans'],
+        );
+        assert.match(data.findings[1].details, /system\.adapter\.vis\.0\.alive/);
+    });
+
+    it('reports an old backup and reports a failed check without failing the others', async () => {
+        ctx.objects['system.adapter.backitup.0'] = instance('backitup.0', { name: 'backitup', enabled: true });
+        ctx.states['backitup.0.history.iobrokerLastTime'] = {
+            val: '1. Dezember 2026',
+            ack: true,
+            ts: Date.now() - 10 * 86_400_000,
+        };
+        ctx.hostLogs.length = 0;
+        ctx.adapter.sendToHost = (host, command, message, callback) => callback({ error: 'host does not answer' });
+        const data = await callOk(ctx.mcp, 'diagnose', { scope: ['backup', 'logs'] });
+        assert.deepEqual(
+            data.findings.map(finding => finding.message.replace(/ \(.*\)$/, '')),
+            ['The last ioBroker backup is 10 days old'],
+        );
+        assert.deepEqual(data.failed, [{ scope: 'logs', error: 'host does not answer' }]);
+    });
+});
+
 describe('find_orphan_states', () => {
     let ctx;
 
