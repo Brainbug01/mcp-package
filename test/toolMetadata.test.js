@@ -13,6 +13,7 @@ const { startMcp, startMcpWithDefaults } = require('./helpers');
 const ALL_TOOLS = [
     'add_instance',
     'check_permissions',
+    'check_script',
     'clear_notifications',
     'create_alias',
     'create_scene',
@@ -124,6 +125,7 @@ const READ_ONLY_TOOLS = [
     'list_notifications',
     'list_scripts',
     'get_script',
+    'check_script',
     'wait_for_state',
     'find_orphan_states',
 ];

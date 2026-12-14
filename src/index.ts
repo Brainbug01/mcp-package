@@ -27,6 +27,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { getAiFriendlyStructure, type Room } from './devices';
 import { iobUriParse } from './iob-uri';
+import { Script } from 'node:vm';
 import { readWindow } from './readWindow';
 import { PERMISSION_KEYS, type McpConfig, type McpPermissions } from './types';
 import { createInProcessMcp } from './inProcessClient';
@@ -262,6 +263,47 @@ function repositoryRequirements(entry: Record<string, any>): Record<string, stri
         }
     }
     return requires;
+}
+
+/** A problem of a script found by `check_script`, at its place in the source (lines and columns from 1). */
+interface ScriptProblem {
+    severity: 'error' | 'warning';
+    line: number;
+    column: number;
+    message: string;
+    sourceLine: string;
+    approximate?: true;
+}
+
+/**
+ * Check the syntax of a JavaScript like the javascript adapter compiles it: wrapped into an async function, so that
+ * `await` is allowed at the top level. Only compiled, never run. For javascript adapters without `checkScript`.
+ *
+ * @param source the source of the script
+ */
+function checkJavaScriptSyntax(source: string): ScriptProblem[] {
+    try {
+        new Script(`(async () => {\n${source}\n})();`, { filename: 'check.js' });
+        return [];
+    } catch (err: unknown) {
+        // The stack starts with "check.js:<line>", the line and a "^" under the column; the wrapper adds a line before
+        const sourceLines = source.split('\n');
+        const stack = String((err as Error)?.stack || '').split('\n');
+        const found = stack[0]?.match(/^check\.js:(\d+)$/);
+        const caret = stack[2]?.indexOf('^') ?? -1;
+        let line = found ? parseInt(found[1], 10) - 1 : 1;
+        let column = caret >= 0 ? caret + 1 : 1;
+        let message = (err as Error)?.message || String(err);
+        if (line < 1) {
+            line = 1;
+            column = 1;
+        } else if (line > sourceLines.length) {
+            line = sourceLines.length;
+            column = sourceLines[line - 1].length + 1;
+            message = `Unexpected end of the script: a "{", "(", "[" or string is not closed (${message})`;
+        }
+        return [{ severity: 'error', line, column, message, sourceLine: sourceLines[line - 1] ?? '' }];
+    }
 }
 
 /** Loose view over an object's `common` for cross-type metadata access. */
@@ -3247,6 +3289,36 @@ export default class McpServer {
             },
         );
 
+        server.registerTool(
+            'check_script',
+            {
+                title: 'Check a script',
+                annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+                description:
+                    'Check a JavaScript or TypeScript for the javascript adapter without saving or running it: ' +
+                    'its syntax and, for TypeScript, the errors of the compiler with the declarations of the global ' +
+                    'scripts. Each problem has its line and column (from 1) in the given source. `wouldRun` tells ' +
+                    'whether the javascript instance would start it. With a javascript adapter that cannot check ' +
+                    'scripts yet, a JavaScript is checked for its syntax only (`checkedBy: "mcp"`) and a TypeScript ' +
+                    'is not checked (`checked: false`).',
+                inputSchema: {
+                    source: z.string().describe('The complete source code'),
+                    engineType: z
+                        .enum(['Javascript/js', 'TypeScript/ts'])
+                        .optional()
+                        .describe('Script language (default "Javascript/js")'),
+                    instance: z.string().optional().describe('javascript instance (default "javascript.0")'),
+                },
+            },
+            async args => {
+                try {
+                    return ok({ ok: true, data: await this.checkScript(args) });
+                } catch (e) {
+                    return fail(e);
+                }
+            },
+        );
+
         if (this.config.allowSetState) {
             server.registerTool(
                 'clear_notifications',
@@ -3629,9 +3701,10 @@ export default class McpServer {
                         'Create a JavaScript/TypeScript script of the javascript adapter or replace the source of ' +
                         'an existing one (a running script restarts with the new source). New scripts are created ' +
                         'disabled unless enabled=true; missing folders are created. Blockly and Rules scripts ' +
-                        'cannot be changed. Test code first with run_script. The result has the new `ts` and, for ' +
-                        'an existing script, the replaced `source`, `name` and `enabled` in `previous` (a large ' +
-                        'source as a download link).',
+                        'cannot be changed. The source is checked first like check_script: with errors it is not ' +
+                        'saved, unless force=true. Test code first with run_script. The result has the problems ' +
+                        'found in `check`, the new `ts` and, for an existing script, the replaced `source`, `name` ' +
+                        'and `enabled` in `previous` (a large source as a download link).',
                     inputSchema: {
                         id: z.string().describe('Script id, e.g. "common.lights" (folder "common") or "lights"'),
                         source: z.string().describe('The complete source code'),
@@ -3644,10 +3717,12 @@ export default class McpServer {
                             .int()
                             .optional()
                             .describe('`ts` of the script as last read: the change is refused if it was changed since'),
+                        force: z.boolean().optional().describe('Save also if check_script finds errors'),
                     },
                 },
                 async args => {
                     try {
+                        const check = await this.checkScriptBeforeSaving(args);
                         await confirm(`Save the script "${args.id}"${args.enabled ? ' and start it' : ''}?`);
                         const result = await this.setScript(args);
                         const previous = result.previous as { source: string } | undefined;
@@ -3663,7 +3738,7 @@ export default class McpServer {
                                   }
                                 : { ...previous, source: undefined, size, sourceOmitted: true };
                         }
-                        return ok({ ok: true, data: result });
+                        return ok({ ok: true, data: check ? { ...result, check } : result });
                     } catch (e) {
                         return fail(e);
                     }
@@ -3870,7 +3945,7 @@ export default class McpServer {
                                 `Create an ioBroker automation: ${description}\n` +
                                 `Find the state ids with list_devices and search_objects, check the existing scripts ` +
                                 `with list_scripts and write a JavaScript for the javascript adapter (on(), ` +
-                                `schedule(), setState()). Test parts with run_script if available, show me the code ` +
+                                `schedule(), setState()). Check it with check_script, test parts with run_script if available, show me the code ` +
                                 `and save it with set_script only after I agreed. If the script tools are not ` +
                                 `available, show me the code so I can paste it into the script editor.`,
                         },
@@ -6184,6 +6259,126 @@ export default class McpServer {
      * Run code once in the javascript adapter (its `execute` message) and return what it logged. Nothing
      * is stored; timers and subscriptions are cleaned up after `timeout`.
      */
+    /**
+     * Check a script without saving or running it: with the message `checkScript` of the javascript adapter if it
+     * has it (its answer to `help` names it), else a JavaScript for its syntax here and a TypeScript not at all.
+     *
+     * @param params the script
+     * @param params.source the source
+     * @param params.engineType the language (default JavaScript)
+     * @param params.instance the javascript instance (default javascript.0)
+     */
+    private async checkScript(params: {
+        source: string;
+        engineType?: 'Javascript/js' | 'TypeScript/ts';
+        instance?: string;
+    }): Promise<Record<string, unknown>> {
+        const engineType = params.engineType || 'Javascript/js';
+        const instance = await this.getInstance(params.instance || 'javascript.0');
+        let unavailable = `"${instance.id}" cannot check scripts: the javascript adapter needs the message checkScript`;
+        if (await this.answersCommand(instance, 'checkScript')) {
+            await this.assertOtherPermission('sendto', `send messages to "${instance.id}"`);
+            const result = await this.adapter.sendToAsync(
+                instance.id,
+                'checkScript',
+                { source: params.source, engineType },
+                { timeout: 60_000, user: this.user },
+            );
+            if (result && typeof result === 'object' && Array.isArray((result as { problems?: unknown }).problems)) {
+                return { checked: true, checkedBy: instance.id, ...(result as Record<string, unknown>) };
+            }
+            unavailable = `"${instance.id}" did not answer the check`;
+        }
+        if (engineType === 'TypeScript/ts') {
+            return { checked: false, engineType, reason: unavailable, problems: [] };
+        }
+        const problems = checkJavaScriptSyntax(params.source);
+        return {
+            checked: true,
+            checkedBy: 'mcp',
+            engineType,
+            ok: !problems.length,
+            wouldRun: !problems.length,
+            problems,
+        };
+    }
+
+    /**
+     * Whether an instance answers a message: it announces `help` (common.supportedMessages) and its answer to `help`
+     * lists the command. False if the user may not send messages.
+     *
+     * @param instance the instance
+     * @param instance.id its ID, e.g. "javascript.0"
+     * @param instance.obj its object
+     * @param command the command
+     */
+    private async answersCommand(
+        instance: { id: string; obj: ioBroker.InstanceObject },
+        command: string,
+    ): Promise<boolean> {
+        const supported = (instance.obj.common as { supportedMessages?: Record<string, unknown> }).supportedMessages;
+        if (!supported?.help) {
+            return false;
+        }
+        try {
+            await this.assertOtherPermission('sendto', 'send messages');
+            const answer = (await this.adapter.sendToAsync(
+                instance.id,
+                'help',
+                {},
+                { timeout: 5_000, user: this.user },
+            )) as { commands?: { command?: string }[] } | undefined;
+            return !!answer?.commands?.some(one => one?.command === command);
+        } catch {
+            return false;
+        }
+    }
+
+    /**
+     * The check of a script before `set_script` saves it: throws if it finds errors, unless `force` is set. Blockly
+     * and Rules scripts are refused by `setScript` anyway, so they are not checked.
+     *
+     * @param params the arguments of set_script
+     * @param params.id the script ID
+     * @param params.source the new source
+     * @param params.engineType the language of a new script
+     * @param params.instance the javascript instance of a new script
+     * @param params.force save also with errors
+     * @returns what the check found, if it found a problem or could not check; else nothing
+     */
+    private async checkScriptBeforeSaving(params: {
+        id: string;
+        source: string;
+        engineType?: 'Javascript/js' | 'TypeScript/ts';
+        instance?: string;
+        force?: boolean;
+    }): Promise<Record<string, unknown> | undefined> {
+        const existing = await this.adapter.getForeignObjectAsync(McpServer.scriptId(params.id), { user: this.user });
+        const common = existing?.type === 'script' ? (existing.common as Partial<ioBroker.ScriptCommon>) : undefined;
+        const engineType = (common?.engineType || params.engineType || 'Javascript/js') as string;
+        if (!/^(javascript|typescript)/i.test(engineType)) {
+            return undefined;
+        }
+        const check = await this.checkScript({
+            source: params.source,
+            engineType: /^typescript/i.test(engineType) ? 'TypeScript/ts' : 'Javascript/js',
+            instance: params.instance || common?.engine?.replace(/^system\.adapter\./, '') || undefined,
+        });
+        const problems = (check.problems || []) as ScriptProblem[];
+        const errors = problems.filter(problem => problem.severity === 'error');
+        if (errors.length && !params.force) {
+            const list = errors
+                .slice(0, 10)
+                .map(error => `line ${error.line}, column ${error.column}: ${error.message}`)
+                .join('; ');
+            throw new Error(
+                `The script was not saved: the check found ${errors.length} error(s): ${list}. ` +
+                    'Fix them, or save it anyway with force=true',
+            );
+        }
+        return problems.length || check.checked === false ? check : undefined;
+    }
+
     private async runScript(params: {
         source: string;
         engineType?: 'Javascript/js' | 'TypeScript/ts';

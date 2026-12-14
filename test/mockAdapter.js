@@ -541,6 +541,23 @@ function createMockAdapter() {
         },
         sendToAsync(instance, command, message, options) {
             messages.sent.push({ instance, command, message, options });
+            if (command === 'help') {
+                // the commands the simulated instance answers, set by a test in `messages.commands`
+                return Promise.resolve({
+                    help: 'mock',
+                    commands: (messages.commands || []).map(one => ({ command: one, write: false })),
+                });
+            }
+            if (command === 'checkScript') {
+                return Promise.resolve(
+                    messages.checkScriptAnswer || {
+                        ok: true,
+                        engineType: message.engineType,
+                        wouldRun: true,
+                        problems: [],
+                    },
+                );
+            }
             if (command === 'execute') {
                 return Promise.resolve({
                     ok: true,
