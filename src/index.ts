@@ -29,6 +29,21 @@ import { getAiFriendlyStructure, type Room } from './devices';
 import { iobUriParse } from './iob-uri';
 import { Script } from 'node:vm';
 import { readWindow } from './readWindow';
+import {
+    REPLACE_SCOPES,
+    USAGE_SCOPES,
+    assertValidId,
+    idSearch,
+    objectUsages,
+    replaceInObject,
+    replaceInScript,
+    replaceInVis,
+    scriptUsages,
+    visUsages,
+    type IdSearch,
+    type Usage,
+    type UsageScope,
+} from './usages';
 import { PERMISSION_KEYS, type McpConfig, type McpPermissions } from './types';
 import { createInProcessMcp } from './inProcessClient';
 import packageJson from '../package.json';
@@ -346,6 +361,18 @@ const LOG_ERROR_HOURS = 24;
 const MEMORY_WARNING_PERCENT = 90;
 /** Free disk space below this share is reported, if the host has no `diskWarning` */
 const DEFAULT_DISK_WARNING_PERCENT = 5;
+
+/** What `replace_id` changes, grouped by object or file, and what it leaves */
+interface ReplacementPlan {
+    id: string;
+    newId: string;
+    children: boolean;
+    newIdExists: boolean;
+    search: IdSearch;
+    changes: { scope: UsageScope; id: string; places: Usage[] }[];
+    notReplaced: (Usage & { reason: string })[];
+    failed?: { scope: UsageScope; id: string; error: string }[];
+}
 
 /** Loose view over an object's `common` for cross-type metadata access. */
 type AnyCommon = {
@@ -2116,6 +2143,54 @@ export default class McpServer {
             },
         );
 
+        server.registerTool(
+            'find_usages',
+            {
+                title: 'Find where an ID is used',
+                annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+                description:
+                    `Find where an ID is used, e.g. before a state or device is deleted or renamed: in the sources ` +
+                    `of scripts (JavaScript, TypeScript, Blockly, Rules, function block diagrams), as target of ` +
+                    `aliases, in scenes, in rooms and functions, in the views of vis and vis-2 projects and in the ` +
+                    `settings of other objects, e.g. of instances. An ID is not found as part of a longer one ` +
+                    `("hue.0.light" is not found in "hue.0.lights"); with children=true the IDs below it are found ` +
+                    `too, e.g. all states of a device. "*" in the ID stands for any characters. IDs that a script ` +
+                    `puts together at run time (e.g. "hue.0." + name) or selects by name or role are not found.${
+                        this.config.allowObjectChange ? ' replace_id replaces the ID in these places.' : ''
+                    }`,
+                inputSchema: {
+                    id: z.string().min(1).describe('The ID, e.g. "hue.0.light.state"; wildcards "*" allowed'),
+                    children: z
+                        .boolean()
+                        .optional()
+                        .describe('Also find the IDs below it, e.g. all states of a device'),
+                    scope: z.array(z.enum(USAGE_SCOPES)).optional().describe('Where to look (default: everywhere)'),
+                    offset: offsetSchema,
+                },
+            },
+            async ({ id, children, scope, offset }) => {
+                try {
+                    const { checked, usages, failed } = await this.findUsages(id, !!children, scope || []);
+                    const page = fitItems(usages, offset);
+                    return ok({
+                        ok: true,
+                        data: {
+                            id,
+                            children: !!children,
+                            checked,
+                            count: usages.length,
+                            summary: McpServer.usageSummary(usages),
+                            usages: page.items,
+                            ...pageInfo(page, usages, 'usages.json'),
+                            ...(failed ? { failed } : {}),
+                        },
+                    });
+                } catch (e) {
+                    return fail(e);
+                }
+            },
+        );
+
         if (this.config.allowSetState) {
             server.registerTool(
                 'set_state',
@@ -2878,7 +2953,9 @@ export default class McpServer {
                     },
                     description:
                         'Delete an ioBroker object (and optionally all its children). ' +
-                        'Be careful: deleting objects that were not created by the user can break adapters.',
+                        'Be careful: deleting objects that were not created by the user can break adapters. ' +
+                        'The result lists in `usages` where the object was still used (as find_usages finds it): ' +
+                        'these places now refer to a missing object.',
                     inputSchema: {
                         id: z.string().describe('Object ID'),
                         recursive: z.boolean().optional().describe('Also delete all child objects'),
@@ -2886,9 +2963,84 @@ export default class McpServer {
                 },
                 async ({ id, recursive }) => {
                     try {
-                        await confirm(`Delete the object "${id}"${recursive ? ' and all its children' : ''}?`);
+                        const usages = await this.usagesBeforeDelete(id, !!recursive);
+                        await confirm(
+                            `Delete the object "${id}"${recursive ? ' and all its children' : ''}?${
+                                usages.length
+                                    ? ` It is still used in ${McpServer.usagePlaces(usages, CONFIRM_ID_COUNT)}.`
+                                    : ''
+                            }`,
+                        );
                         await this.deleteObject(id, recursive);
-                        return ok({ ok: true, data: { id, deleted: true } });
+                        return ok({
+                            ok: true,
+                            data: {
+                                id,
+                                deleted: true,
+                                ...(usages.length
+                                    ? {
+                                          stillUsed: usages.length,
+                                          usages: usages.slice(0, CONFIRM_ID_COUNT),
+                                          hint: `These places now refer to a missing object${
+                                              usages.length > CONFIRM_ID_COUNT
+                                                  ? `; find_usages lists all ${usages.length}`
+                                                  : ''
+                                          }`,
+                                      }
+                                    : {}),
+                            },
+                        });
+                    } catch (e) {
+                        return fail(e);
+                    }
+                },
+            );
+
+            server.registerTool(
+                'replace_id',
+                {
+                    title: 'Replace an ID everywhere it is used',
+                    annotations: {
+                        readOnlyHint: false,
+                        destructiveHint: true,
+                        idempotentHint: true,
+                        openWorldHint: false,
+                    },
+                    description:
+                        'Replace an ID with another one everywhere it is used, e.g. after a device was replaced and ' +
+                        'got a new ID: in the sources of scripts (in the blocks of Blockly scripts too), as target ' +
+                        'of aliases, in scenes, in rooms and functions and in the views of vis and vis-2 projects. ' +
+                        'With children=true the IDs below it are replaced too and keep their rest ' +
+                        '("zigbee.0.old.state" becomes "zigbee.0.new.state"). The objects themselves are not ' +
+                        'renamed. An ID in the settings of other objects (e.g. of an instance) is not replaced but ' +
+                        'listed in `notReplaced`. Running scripts restart with the changed source. ' +
+                        `${this.config.allowScriptChange ? '' : 'Scripts are not changed: that needs "Allow changing scripts". '}` +
+                        'With dryRun=true nothing is changed and the result lists the changes.',
+                    inputSchema: {
+                        id: z.string().min(1).describe('The ID to replace, e.g. "zigbee.0.00158d0001a2b3c4" (no "*")'),
+                        newId: z.string().min(1).describe('The new ID'),
+                        children: z.boolean().optional().describe('Replace the IDs below it too, keeping their rest'),
+                        scope: z
+                            .array(z.enum(REPLACE_SCOPES))
+                            .optional()
+                            .describe('Where to replace (default: everywhere it can)'),
+                        dryRun: z.boolean().optional().describe('Only list the changes, change nothing'),
+                    },
+                },
+                async ({ id, newId, children, scope, dryRun }) => {
+                    try {
+                        const plan = await this.planReplacement(id, newId, !!children, scope || []);
+                        if (dryRun || !plan.changes.length) {
+                            return ok({ ok: true, data: { ...McpServer.planResult(plan), dryRun: !!dryRun } });
+                        }
+                        const targets = plan.changes.map(change => change.id);
+                        const more = targets.length - CONFIRM_ID_COUNT;
+                        await confirm(
+                            `Replace "${id}"${children ? ' and the IDs below it' : ''} with "${newId}" in ` +
+                                `${targets.length} object(s) or file(s): ${targets.slice(0, CONFIRM_ID_COUNT).join(', ')}` +
+                                `${more > 0 ? ` and ${more} more` : ''}?`,
+                        );
+                        return ok({ ok: true, data: await this.applyReplacement(plan, newId) });
                     } catch (e) {
                         return fail(e);
                     }
@@ -6580,6 +6732,274 @@ export default class McpServer {
                         .join(', ') + (orphans.length > 10 ? ', ...' : ''),
             },
         ];
+    }
+
+    /**
+     * Where an ID is used: in the sources of scripts, aliases, scenes, rooms and functions, the views of vis and
+     * vis-2 projects and the settings of other objects. The objects are read once; a vis project that cannot be read
+     * is reported in `failed`.
+     *
+     * @param id the ID, wildcards "*" allowed
+     * @param children whether the IDs below it count as well
+     * @param scopes where to look (empty: everywhere)
+     */
+    private async findUsages(
+        id: string,
+        children: boolean,
+        scopes: readonly UsageScope[],
+    ): Promise<{
+        checked: UsageScope[];
+        usages: Usage[];
+        failed?: { scope: UsageScope; id: string; error: string }[];
+    }> {
+        const wanted = new Set<UsageScope>(scopes.length ? scopes : USAGE_SCOPES);
+        const search = idSearch(id, children);
+        const usages: Usage[] = [];
+        const failed: { scope: UsageScope; id: string; error: string }[] = [];
+        const visInstances: string[] = [];
+        const list = await this.adapter.getObjectListAsync(
+            { startkey: '', endkey: '香' },
+            { sorted: true, user: this.user },
+        );
+        for (const row of list.rows) {
+            const obj = row.value;
+            if (!obj?._id) {
+                continue;
+            }
+            if (obj.type === 'script') {
+                if (wanted.has('scripts')) {
+                    const common = obj.common as Partial<ioBroker.ScriptCommon>;
+                    const source = typeof common.source === 'string' ? common.source : '';
+                    usages.push(...scriptUsages(obj._id, source, common.engineType || 'Javascript/js', search));
+                }
+                continue;
+            }
+            usages.push(...objectUsages(obj, search, wanted));
+            if (obj.type === 'instance' && /^system\.adapter\.vis(-2)?\.\d+$/.test(obj._id)) {
+                visInstances.push(obj._id.substring('system.adapter.'.length));
+            }
+        }
+        if (wanted.has('vis')) {
+            for (const instance of visInstances) {
+                let files: string[];
+                try {
+                    files = await this.visProjectFiles(instance);
+                } catch (e) {
+                    failed.push({ scope: 'vis', id: instance, error: e instanceof Error ? e.message : String(e) });
+                    continue;
+                }
+                for (const file of files) {
+                    try {
+                        usages.push(...visUsages(file, await this.readTextFile(file), search));
+                    } catch (e) {
+                        failed.push({ scope: 'vis', id: file, error: e instanceof Error ? e.message : String(e) });
+                    }
+                }
+            }
+        }
+        return {
+            checked: USAGE_SCOPES.filter(scope => wanted.has(scope)),
+            usages,
+            ...(failed.length ? { failed } : {}),
+        };
+    }
+
+    /** The files of the projects of a vis or vis-2 instance, e.g. "vis-2.0/main/vis-views.json". */
+    private async visProjectFiles(instance: string): Promise<string[]> {
+        const entries = await this.adapter.readDirAsync(instance, '', { user: this.user });
+        const files: string[] = [];
+        for (const entry of entries || []) {
+            if (entry.isDir && (await this.adapter.fileExistsAsync(instance, `${entry.file}/vis-views.json`))) {
+                files.push(`${instance}/${entry.file}/vis-views.json`);
+            }
+        }
+        return files;
+    }
+
+    /** The content of a file of an adapter file storage as text. */
+    private async readTextFile(path: string): Promise<string> {
+        const { adapterName, fileName } = McpServer.parseFilePath(path);
+        const data = await this.adapter.readFileAsync(adapterName, fileName, { user: this.user });
+        const file = (data as { file?: string | Buffer })?.file;
+        if (file === undefined || file === null) {
+            throw new Error(`File "${path}" not found`);
+        }
+        return Buffer.isBuffer(file) ? file.toString('utf8') : String(file);
+    }
+
+    /** How many usages each scope has. */
+    private static usageSummary(usages: Usage[]): Partial<Record<UsageScope, number>> {
+        const summary: Partial<Record<UsageScope, number>> = {};
+        for (const usage of usages) {
+            summary[usage.scope] = (summary[usage.scope] || 0) + 1;
+        }
+        return summary;
+    }
+
+    /** "script.js.lights (line 3), alias.0.lamp and 2 more" for a confirmation. */
+    private static usagePlaces(usages: Usage[], max: number): string {
+        const places = [
+            ...new Set(usages.map(usage => (usage.scope === 'scripts' ? `${usage.id} (${usage.place})` : usage.id))),
+        ];
+        const more = places.length - max;
+        return `${places.slice(0, max).join(', ')}${more > 0 ? ` and ${more} more` : ''}`;
+    }
+
+    /**
+     * Where an object that is about to be deleted is still used (with `recursive`, also its children). Empty if
+     * that cannot be found out: the deletion does not depend on it.
+     */
+    private async usagesBeforeDelete(id: string, recursive: boolean): Promise<Usage[]> {
+        try {
+            return (await this.findUsages(id, recursive, [])).usages;
+        } catch (e) {
+            this.adapter.log.debug(`Cannot find the usages of "${id}": ${e instanceof Error ? e.message : String(e)}`);
+            return [];
+        }
+    }
+
+    /**
+     * What `replace_id` changes: the usages of the ID grouped by object or file, and the usages it does not change
+     * (in the settings of other objects, or in scripts without "Allow changing scripts").
+     *
+     * @param id the ID to replace
+     * @param newId the new ID
+     * @param children whether the IDs below it are replaced too
+     * @param scopes where to replace (empty: everywhere it can)
+     */
+    private async planReplacement(
+        id: string,
+        newId: string,
+        children: boolean,
+        scopes: readonly UsageScope[],
+    ): Promise<ReplacementPlan> {
+        assertValidId(id, 'id');
+        assertValidId(newId, 'newId');
+        if (id === newId) {
+            throw new Error('id and newId are the same');
+        }
+        const { usages, failed } = await this.findUsages(
+            id,
+            children,
+            scopes.length ? scopes : [...REPLACE_SCOPES, 'objects'],
+        );
+        const changes = new Map<string, ReplacementPlan['changes'][number]>();
+        const notReplaced: ReplacementPlan['notReplaced'] = [];
+        for (const usage of usages) {
+            if (usage.scope === 'objects') {
+                notReplaced.push({ ...usage, reason: 'a setting of the object: it is not changed by replace_id' });
+            } else if (usage.scope === 'scripts' && !this.config.allowScriptChange) {
+                notReplaced.push({ ...usage, reason: 'changing scripts needs "Allow changing scripts"' });
+            } else {
+                const key = `${usage.scope}\u0000${usage.id}`;
+                const change = changes.get(key) || { scope: usage.scope, id: usage.id, places: [] };
+                change.places.push(usage);
+                changes.set(key, change);
+            }
+        }
+        let newIdExists = false;
+        try {
+            newIdExists = !!(await this.adapter.getForeignObjectAsync(newId, { user: this.user }));
+        } catch {
+            // may not be read: as if it did not exist
+        }
+        return {
+            id,
+            newId,
+            children,
+            newIdExists,
+            search: idSearch(id, children),
+            changes: [...changes.values()],
+            notReplaced,
+            ...(failed ? { failed } : {}),
+        };
+    }
+
+    /** The result of `replace_id` with dryRun, or when there is nothing to replace. */
+    private static planResult(plan: ReplacementPlan): Record<string, unknown> {
+        return {
+            id: plan.id,
+            newId: plan.newId,
+            children: plan.children,
+            newIdExists: plan.newIdExists,
+            changes: plan.changes.map(change => ({
+                scope: change.scope,
+                id: change.id,
+                places: change.places.map(({ place, found, text }) => ({ place, found, ...(text ? { text } : {}) })),
+            })),
+            ...(plan.notReplaced.length ? { notReplaced: plan.notReplaced } : {}),
+            ...(plan.failed ? { failed: plan.failed } : {}),
+        };
+    }
+
+    /**
+     * Replace the ID as planned. Each object and file is read again just before it is changed, so a change made since
+     * the plan is kept; one that fails is reported in `failed` and the others are still changed.
+     *
+     * @param plan what to change
+     * @param newId the new ID
+     */
+    private async applyReplacement(plan: ReplacementPlan, newId: string): Promise<Record<string, unknown>> {
+        const replaced: { scope: UsageScope; id: string; count: number }[] = [];
+        const failed: { scope: UsageScope; id: string; error: string }[] = [...(plan.failed || [])];
+        for (const change of plan.changes) {
+            try {
+                const count = await this.replaceIn(change.scope, change.id, plan.search, newId);
+                if (count) {
+                    replaced.push({ scope: change.scope, id: change.id, count });
+                }
+            } catch (e) {
+                failed.push({ scope: change.scope, id: change.id, error: e instanceof Error ? e.message : String(e) });
+            }
+        }
+        return {
+            id: plan.id,
+            newId,
+            children: plan.children,
+            newIdExists: plan.newIdExists,
+            replaced,
+            ...(plan.notReplaced.length ? { notReplaced: plan.notReplaced } : {}),
+            ...(failed.length ? { failed } : {}),
+            ...(plan.newIdExists ? {} : { hint: `There is no object "${newId}" (yet)` }),
+        };
+    }
+
+    /**
+     * Replace the ID in one script, alias, scene, room or function, or vis project.
+     *
+     * @returns how many IDs were replaced
+     */
+    private async replaceIn(scope: UsageScope, id: string, search: IdSearch, newId: string): Promise<number> {
+        if (scope === 'vis') {
+            const { adapterName, fileName } = McpServer.parseFilePath(id);
+            const replaced = replaceInVis(await this.readTextFile(id), search, newId);
+            if (replaced.count) {
+                await this.adapter.writeFileAsync(adapterName, fileName, replaced.text, { user: this.user });
+            }
+            return replaced.count;
+        }
+        const obj = await this.adapter.getForeignObjectAsync(id, { user: this.user });
+        if (!obj) {
+            throw new Error(`Object "${id}" does not exist (anymore)`);
+        }
+        let count: number;
+        if (scope === 'scripts') {
+            const common = obj.common as Partial<ioBroker.ScriptCommon>;
+            const replaced = replaceInScript(
+                typeof common.source === 'string' ? common.source : '',
+                common.engineType || 'Javascript/js',
+                search,
+                newId,
+            );
+            common.source = replaced.source;
+            count = replaced.count;
+        } else {
+            count = replaceInObject(obj, scope, search, newId);
+        }
+        if (count) {
+            await this.writeObject(id, obj);
+        }
+        return count;
     }
 
     /** Read the current notifications of one or all hosts, one entry per category and instance. */
