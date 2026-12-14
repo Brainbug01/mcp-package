@@ -149,6 +149,15 @@ All options that change the system are **off** by default; turn on only what the
 - **Allow download/upload links** (`transferLinks`): Tools may hand out short-lived links for data that is too large
   for an MCP message, see [Large results and files](#large-results-and-files). Default: **on**.
 
+**Tool selection**
+- **Only reading tools** (`readOnly`): Offer only the tools that read (`readOnlyHint`), whatever the options above
+  allow. A quick way to let a client look without changing anything. Default: **off**.
+- **Tools turned off** (`disabledTools`): Tools not to offer, by name, separated by commas, e.g.
+  `set_states, delete_object`. They are not listed and cannot be called; the options above and the rights of the
+  user still decide about all other tools. Default: empty. Embedders may pass a list.
+- **Tool switches** (`tools`): The same as a switch per tool, e.g. `{"set_states": false}`: `false` turns a tool off,
+  a tool not named is offered. Both settings apply together.
+
 **Developers**
 - **Allow installing packages (developers only)** (`allowPackageInstall`): Offer the `install_package` tool, which
   installs an adapter package on an ioBroker host - from npm, GitHub, a URL or a `.tgz` file - exactly like
@@ -385,6 +394,7 @@ client calls it and its result is verified:
 * (@GermanBluefox) Notes of the administrator about the installation (`installationNotes`, up to 2000 characters) are offered as the prompt `installation_notes` and the resource `iobnotes://installation` (#37)
 * (@GermanBluefox) `set_object`, `set_script`, `create_scene` and `write_file` return what they replaced (`previous`; old passwords are not returned) and the new `ts`, so a change can be undone; with `expectedTs` (`expectedSha256` for files) they refuse to overwrite a change made since the object or file was read. `get_script` returns `ts`, `read_file` returns `sha256` (#36)
 * (@GermanBluefox) New tool `check_script` checks a script without saving or running it, with the message `checkScript` of the javascript adapter (TypeScript with the declarations of the global scripts) or, with an older javascript adapter, a JavaScript for its syntax only; `set_script` checks the source first and does not save it with errors unless `force: true` (#35)
+* (@GermanBluefox) Single tools can be turned off (`disabledTools`, or `tools` with a switch per tool), and `readOnly` offers only the reading tools whatever the other options allow (#44)
 
 ### 1.11.2 (2026-12-13)
 * (@GermanBluefox) Tool descriptions only describe the tools: no more instructions to the model (`ping_host`) and no curl commands (`read_file`, `prepare_upload`), as the Claude connector directory requires

@@ -62,6 +62,20 @@ export interface McpConfig {
      * `iobnotes://installation`. Empty (default): neither is offered.
      */
     installationNotes?: string;
+    /**
+     * Offer only the tools that read (`readOnlyHint`), whatever the other permission toggles allow (default: false).
+     */
+    readOnly?: boolean;
+    /**
+     * Tools not to offer, by name, separated by commas or spaces (or as a list), e.g. `set_states, delete_object`.
+     * Empty (default): every tool the other toggles allow.
+     */
+    disabledTools?: string | string[];
+    /**
+     * Tools by name, `false` turns one off (like {@link disabledTools}), e.g. `{ "set_states": false }`; a tool not
+     * named is offered. The form of a list of switches in a settings dialog.
+     */
+    tools?: Record<string, boolean>;
     certPublic: string;
     certPrivate: string;
     certChained: string;
@@ -83,6 +97,9 @@ export type McpPermissions = Pick<
     | 'sendToAllowlist'
     | 'confirmDangerous'
     | 'transferLinks'
+    | 'readOnly'
+    | 'disabledTools'
+    | 'tools'
 >;
 
 /** All keys of {@link McpPermissions}. */
@@ -97,4 +114,7 @@ export const PERMISSION_KEYS: (keyof McpPermissions)[] = [
     'sendToAllowlist',
     'confirmDangerous',
     'transferLinks',
+    'readOnly',
+    'disabledTools',
+    'tools',
 ];
