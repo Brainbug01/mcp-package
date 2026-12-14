@@ -26,6 +26,7 @@ const ALL_TOOLS = [
     'enable_script',
     'file_exists',
     'find_orphan_states',
+    'find_usages',
     'get_logs',
     'get_object',
     'get_script',
@@ -47,6 +48,7 @@ const ALL_TOOLS = [
     'ping_host',
     'read_file',
     'rename_file',
+    'replace_id',
     'restart_instance',
     'run_script',
     'search_adapter_repository',
@@ -77,6 +79,7 @@ const OBJECT_CHANGE_TOOLS = [
     'set_object',
     'delete_object',
     'delete_orphan_states',
+    'replace_id',
     'create_state',
     'create_scene',
     'create_alias',
@@ -130,6 +133,7 @@ const READ_ONLY_TOOLS = [
     'check_script',
     'wait_for_state',
     'find_orphan_states',
+    'find_usages',
 ];
 
 describe('tool metadata', () => {

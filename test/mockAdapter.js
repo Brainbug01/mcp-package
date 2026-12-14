@@ -458,18 +458,26 @@ function createMockAdapter() {
             files[adapterName][fileName] = data;
             return Promise.resolve();
         },
+        /** Like js-controller: the entries directly in the directory, sub-directories with isDir */
         readDirAsync(adapterName, dirName) {
             const storage = files[adapterName] || {};
             const prefix = dirName ? `${dirName}/` : '';
-            const entries = Object.keys(storage)
-                .filter(name => name.startsWith(prefix))
-                .map(name => ({
-                    file: name.substring(prefix.length),
-                    isDir: false,
-                    stats: { size: Buffer.byteLength(String(storage[name])) },
-                    modifiedAt: 1_750_000_000_000,
-                }));
-            return Promise.resolve(entries);
+            const entries = new Map();
+            for (const name of Object.keys(storage).filter(name => name.startsWith(prefix))) {
+                const rest = name.substring(prefix.length);
+                const dir = rest.includes('/') ? rest.split('/')[0] : null;
+                if (dir) {
+                    entries.set(dir, { file: dir, isDir: true, stats: {}, modifiedAt: 1_750_000_000_000 });
+                } else if (rest) {
+                    entries.set(rest, {
+                        file: rest,
+                        isDir: false,
+                        stats: { size: Buffer.byteLength(String(storage[name])) },
+                        modifiedAt: 1_750_000_000_000,
+                    });
+                }
+            }
+            return Promise.resolve([...entries.values()]);
         },
         fileExistsAsync(adapterName, fileName) {
             return Promise.resolve(!!(files[adapterName] && files[adapterName][fileName] !== undefined));

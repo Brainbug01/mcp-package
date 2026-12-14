@@ -1386,7 +1386,14 @@ describe('adapter management', () => {
     it('list_adapter_updates compares the installed with the repository version', async () => {
         const data = await callOk(ctx.mcp, 'list_adapter_updates', {});
         assert.deepEqual(data.updates, [
-            { name: 'hue', installed: '3.8.0', available: '3.9.0', title: 'Philips Hue', news: [], newsComplete: false },
+            {
+                name: 'hue',
+                installed: '3.8.0',
+                available: '3.9.0',
+                title: 'Philips Hue',
+                news: [],
+                newsComplete: false,
+            },
         ]);
     });
 
@@ -2728,5 +2735,279 @@ describe('failed logins', () => {
         const mock = createMockAdapter();
         const logged = login(mock, { path: '/mcp', headers: { authorization: 'Bearer valid' } }, 200);
         assert.equal(logged.length, 0);
+    });
+});
+
+describe('find_usages and replace_id', () => {
+    let ctx;
+
+    /** The last line of a Blockly script, as the editor writes it */
+    const blocks = xml => `//${Buffer.from(encodeURIComponent(xml)).toString('base64')}`;
+    const decodeBlocks = source =>
+        decodeURIComponent(Buffer.from(source.split('\n').pop().substring(2), 'base64').toString('latin1'));
+    const script = (id, engineType, source) => ({
+        _id: id,
+        type: 'script',
+        common: { name: id, enabled: true, engine: 'system.adapter.javascript.0', engineType, source },
+        native: {},
+    });
+    const VIEWS = {
+        Main: {
+            settings: { style: {} },
+            widgets: {
+                w00001: { tpl: 'tplValue', data: { oid: 'hue.0.light.state' }, style: {} },
+                w00002: { tpl: 'tplHtml', data: { html: 'Brightness: {hue.0.light.brightness} %' }, style: {} },
+            },
+        },
+    };
+
+    async function setup(options) {
+        ctx = await startMcp(options);
+        const { objects, files } = ctx;
+        objects['script.js.lights'] = script(
+            'script.js.lights',
+            'Javascript/js',
+            [
+                "const id = 'hue.0.light.state';",
+                "on({ id: 'hue.0.lights' }, () => {});",
+                "setState('hue.0.light.state', true);",
+                '// hue.0.light.state_old is gone',
+            ].join('\n'),
+        );
+        objects['script.js.blocks'] = script(
+            'script.js.blocks',
+            'Blockly',
+            `setState('hue.0.light.state', true);\n${blocks(
+                '<xml xmlns="https://developers.google.com/blockly/xml"><block type="control">' +
+                    '<field name="OID">hue.0.light.state</field></block></xml>',
+            )}`,
+        );
+        objects['script.js.rules'] = script(
+            'script.js.rules',
+            'Rules',
+            'setState("hue.0.light.state", false);\n//{"rules":[{"oid":"hue.0.light.state"}]}',
+        );
+        objects['alias.0.lamp'] = {
+            _id: 'alias.0.lamp',
+            type: 'state',
+            common: {
+                name: 'Lamp',
+                type: 'boolean',
+                role: 'switch',
+                read: true,
+                write: true,
+                alias: { id: { read: 'hue.0.light.state', write: 'hue.0.light.state' } },
+            },
+            native: {},
+        };
+        objects['scene.0.evening'] = {
+            _id: 'scene.0.evening',
+            type: 'state',
+            common: { name: 'Evening', type: 'boolean', role: 'scene.state', engine: 'system.adapter.scene.0' },
+            native: {
+                onTrue: { trigger: { id: 'hue.0.light.brightness' } },
+                members: [{ id: 'hue.0.light.state', setIfTrue: true }],
+            },
+        };
+        objects['enum.functions.light'].common.members = ['hue.0.light', 'hue.0.light.state'];
+        objects['system.adapter.telegram.0'] = {
+            _id: 'system.adapter.telegram.0',
+            type: 'instance',
+            common: { name: 'telegram', enabled: true },
+            native: { stateId: 'hue.0.light.state' },
+        };
+        objects['system.adapter.vis-2.0'] = {
+            _id: 'system.adapter.vis-2.0',
+            type: 'instance',
+            common: { name: 'vis-2', enabled: true },
+            native: {},
+        };
+        files['vis-2.0'] = {
+            'main/vis-views.json': JSON.stringify(VIEWS, null, 2),
+            'main/img/lamp.png': 'png',
+        };
+    }
+
+    afterEach(async () => {
+        await ctx.mcp.close();
+    });
+
+    it('find_usages finds an ID in scripts, aliases, scenes, rooms and functions, vis and settings', async () => {
+        await setup();
+        const data = await callOk(ctx.mcp, 'find_usages', { id: 'hue.0.light.state' });
+        assert.deepEqual(data.checked, ['scripts', 'aliases', 'scenes', 'enums', 'vis', 'objects']);
+        assert.deepEqual(data.summary, { scripts: 6, aliases: 2, scenes: 1, enums: 1, vis: 1, objects: 1 });
+        assert.equal(data.count, 12);
+        const places = data.usages.map(usage => `${usage.id} ${usage.place}`);
+        assert.deepEqual(places.filter(place => place.startsWith('script.js.')).sort(), [
+            'script.js.blocks blocks',
+            'script.js.blocks line 1',
+            'script.js.lights line 1',
+            'script.js.lights line 3',
+            'script.js.rules line 1',
+            'script.js.rules rules',
+        ]);
+        const line = data.usages.find(usage => usage.id === 'script.js.lights' && usage.place === 'line 3');
+        assert.equal(line.text, "setState('hue.0.light.state', true);");
+        assert.deepEqual(line.found, ['hue.0.light.state']);
+        assert.ok(places.includes('alias.0.lamp common.alias.id.read'));
+        assert.ok(places.includes('alias.0.lamp common.alias.id.write'));
+        assert.ok(places.includes('scene.0.evening native.members[0].id'));
+        assert.ok(places.includes('enum.functions.light common.members'));
+        assert.ok(places.includes('vis-2.0/main/vis-views.json view "Main", widget w00001, data.oid'));
+        assert.ok(places.includes('system.adapter.telegram.0 native.stateId'));
+    });
+
+    it('find_usages finds the IDs below one with children, and with wildcards', async () => {
+        await setup();
+        const children = await callOk(ctx.mcp, 'find_usages', {
+            id: 'hue.0.light',
+            children: true,
+            scope: ['scenes', 'enums', 'vis'],
+        });
+        assert.deepEqual(children.checked, ['scenes', 'enums', 'vis']);
+        assert.deepEqual(children.summary, { scenes: 2, enums: 2, vis: 2 });
+        const binding = children.usages.find(usage => usage.place.includes('w00002'));
+        assert.deepEqual(binding.found, ['hue.0.light.brightness']);
+        const functions = children.usages.find(usage => usage.id === 'enum.functions.light');
+        assert.deepEqual(functions.found, ['hue.0.light', 'hue.0.light.state']);
+
+        const exact = await callOk(ctx.mcp, 'find_usages', { id: 'hue.0.light', scope: ['enums', 'scripts'] });
+        assert.deepEqual(exact.summary, { enums: 2 }, '"hue.0.lights" and "hue.0.light.state" are other IDs');
+
+        const wildcard = await callOk(ctx.mcp, 'find_usages', { id: 'hue.0.*.state', scope: ['scripts'] });
+        assert.equal(wildcard.summary.scripts, 6);
+    });
+
+    it('replace_id with dryRun lists the changes and changes nothing', async () => {
+        await setup();
+        const before = JSON.stringify(ctx.objects);
+        const data = await callOk(ctx.mcp, 'replace_id', {
+            id: 'hue.0.light.state',
+            newId: 'zigbee.0.lamp.state',
+            dryRun: true,
+        });
+        assert.equal(data.dryRun, true);
+        assert.equal(data.newIdExists, false);
+        assert.deepEqual(data.changes.map(change => `${change.scope} ${change.id}`).sort(), [
+            'aliases alias.0.lamp',
+            'enums enum.functions.light',
+            'scenes scene.0.evening',
+            'scripts script.js.blocks',
+            'scripts script.js.lights',
+            'scripts script.js.rules',
+            'vis vis-2.0/main/vis-views.json',
+        ]);
+        assert.equal(data.notReplaced.length, 1);
+        assert.equal(data.notReplaced[0].id, 'system.adapter.telegram.0');
+        assert.equal(JSON.stringify(ctx.objects), before);
+    });
+
+    it('replace_id replaces the ID everywhere it can, in the blocks of Blockly too', async () => {
+        await setup();
+        const data = await callOk(ctx.mcp, 'replace_id', { id: 'hue.0.light.state', newId: 'zigbee.0.lamp.state' });
+        assert.deepEqual(Object.fromEntries(data.replaced.map(one => [one.id, one.count])), {
+            'script.js.lights': 2,
+            'script.js.blocks': 2,
+            'script.js.rules': 2,
+            'alias.0.lamp': 2,
+            'scene.0.evening': 1,
+            'enum.functions.light': 1,
+            'vis-2.0/main/vis-views.json': 1,
+        });
+        assert.match(data.hint, /no object "zigbee.0.lamp.state"/);
+        assert.equal(data.notReplaced[0].id, 'system.adapter.telegram.0');
+
+        const { objects, files } = ctx;
+        assert.equal(
+            objects['script.js.lights'].common.source,
+            [
+                "const id = 'zigbee.0.lamp.state';",
+                "on({ id: 'hue.0.lights' }, () => {});",
+                "setState('zigbee.0.lamp.state', true);",
+                '// hue.0.light.state_old is gone',
+            ].join('\n'),
+        );
+        const blockly = objects['script.js.blocks'].common.source;
+        assert.ok(blockly.startsWith("setState('zigbee.0.lamp.state', true);\n//"));
+        assert.match(decodeBlocks(blockly), /<field name="OID">zigbee\.0\.lamp\.state<\/field>/);
+        assert.equal(
+            objects['script.js.rules'].common.source,
+            'setState("zigbee.0.lamp.state", false);\n//{"rules":[{"oid":"zigbee.0.lamp.state"}]}',
+        );
+        assert.deepEqual(objects['alias.0.lamp'].common.alias.id, {
+            read: 'zigbee.0.lamp.state',
+            write: 'zigbee.0.lamp.state',
+        });
+        assert.equal(objects['scene.0.evening'].native.members[0].id, 'zigbee.0.lamp.state');
+        assert.equal(objects['scene.0.evening'].native.onTrue.trigger.id, 'hue.0.light.brightness');
+        assert.deepEqual(objects['enum.functions.light'].common.members, ['hue.0.light', 'zigbee.0.lamp.state']);
+        assert.equal(objects['alias.0.lamp'].from, 'system.adapter.mcp.0.mcp');
+        const views = JSON.parse(files['vis-2.0']['main/vis-views.json']);
+        assert.equal(views.Main.widgets.w00001.data.oid, 'zigbee.0.lamp.state');
+        assert.equal(views.Main.widgets.w00002.data.html, VIEWS.Main.widgets.w00002.data.html);
+        assert.equal(objects['system.adapter.telegram.0'].native.stateId, 'hue.0.light.state');
+
+        const left = await callOk(ctx.mcp, 'find_usages', { id: 'hue.0.light.state' });
+        assert.deepEqual(left.summary, { objects: 1 });
+    });
+
+    it('replace_id with children keeps the rest of the IDs below, and a room gets a member only once', async () => {
+        await setup();
+        const data = await callOk(ctx.mcp, 'replace_id', {
+            id: 'hue.0.light',
+            newId: 'hue.1.lamp',
+            children: true,
+            scope: ['vis', 'enums'],
+        });
+        assert.equal(data.replaced.length, 3);
+        const views = JSON.parse(ctx.files['vis-2.0']['main/vis-views.json']);
+        assert.equal(views.Main.widgets.w00001.data.oid, 'hue.1.lamp.state');
+        assert.equal(views.Main.widgets.w00002.data.html, 'Brightness: {hue.1.lamp.brightness} %');
+        assert.deepEqual(ctx.objects['enum.functions.light'].common.members, ['hue.1.lamp', 'hue.1.lamp.state']);
+        assert.equal(ctx.objects['script.js.lights'].common.source.includes('hue.0.light.state'), true);
+
+        await callOk(ctx.mcp, 'replace_id', { id: 'hue.1.lamp.state', newId: 'hue.1.lamp', scope: ['enums'] });
+        assert.deepEqual(ctx.objects['enum.functions.light'].common.members, ['hue.1.lamp']);
+    });
+
+    it('replace_id leaves scripts without "Allow changing scripts" and refuses invalid IDs', async () => {
+        await setup({ allowScriptChange: false });
+        const data = await callOk(ctx.mcp, 'replace_id', { id: 'hue.0.light.state', newId: 'zigbee.0.lamp.state' });
+        assert.equal(
+            data.replaced.some(one => one.scope === 'scripts'),
+            false,
+        );
+        const scripts = data.notReplaced.filter(one => one.scope === 'scripts');
+        assert.equal(scripts.length, 6);
+        assert.match(scripts[0].reason, /Allow changing scripts/);
+        assert.equal(ctx.objects['script.js.lights'].common.source.includes('zigbee'), false);
+
+        for (const [id, newId, error] of [
+            ['hue.0.*', 'hue.1.x', /not a valid ID/],
+            ['hue.0.light', 'hue.1.light*', /not a valid ID/],
+            ['hue.0.light', 'hue.0.light', /the same/],
+        ]) {
+            const result = await call(ctx.mcp, 'replace_id', { id, newId });
+            assert.equal(result.isError, true);
+            assert.match(result.json.error, error);
+        }
+    });
+
+    it('delete_object tells where the deleted object was still used', async () => {
+        await setup();
+        const data = await callOk(ctx.mcp, 'delete_object', { id: 'hue.0.light.state' });
+        assert.equal(data.deleted, true);
+        assert.equal(data.stillUsed, 12);
+        assert.equal(data.usages.length, 10);
+        assert.match(data.hint, /find_usages lists all 12/);
+
+        const brightness = await callOk(ctx.mcp, 'delete_object', { id: 'hue.0.light.brightness' });
+        assert.deepEqual(brightness.usages.map(usage => usage.scope).sort(), ['scenes', 'vis']);
+        assert.equal(brightness.hint, 'These places now refer to a missing object');
+
+        ctx.objects['0_userdata.0.unused'] = { _id: '0_userdata.0.unused', type: 'state', common: {}, native: {} };
+        const unused = await callOk(ctx.mcp, 'delete_object', { id: '0_userdata.0.unused' });
+        assert.deepEqual(unused, { id: '0_userdata.0.unused', deleted: true });
     });
 });
