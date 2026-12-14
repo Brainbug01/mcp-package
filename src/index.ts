@@ -160,6 +160,11 @@ const CONFIRM_ID_COUNT = 10;
 const MAX_INSTALLATION_NOTES = 2000;
 /** URI of the resource with the installation notes. */
 const INSTALLATION_NOTES_URI = 'iobnotes://installation';
+/** Up to this size the previous source of a changed script is returned; a larger one as a download link. */
+const MAX_PREVIOUS_SOURCE_BYTES = 256 * 1024;
+/** Description of the `expectedTs` parameter of the object writing tools. */
+const EXPECTED_TS_DESCRIPTION =
+    '`ts` of the object as last read: the change is refused if the object was changed since then';
 
 /** A state without object, as `find_orphan_states` reports it. */
 interface OrphanState {
@@ -397,6 +402,11 @@ function wireSize(text: string): number {
     return Buffer.byteLength(JSON.stringify(text));
 }
 
+/** SHA-256 of a file content as hex. */
+function sha256Of(data: Buffer | string): string {
+    return createHash('sha256').update(data).digest('hex');
+}
+
 /** A part of a list that fits into a tool result. */
 interface Page<T> {
     items: T[];
@@ -575,6 +585,8 @@ export default class McpServer {
     /** Temporary folder for the files of the links, created on first use. */
     private transferDir?: string;
     private transferTimer?: NodeJS.Timeout;
+    /** `ts` of the last object this server wrote */
+    private lastWrittenTs = 0;
 
     constructor(
         server: HttpServer | HttpsServer | null,
@@ -1330,23 +1342,57 @@ export default class McpServer {
     /**
      * `from`, `user` and `ts` of an object written now. js-controller sets them only if the object has none, so
      * they are always given: an object read before, or one sent by the client, must not keep the old or a made-up
-     * author.
+     * author. `ts` grows with every write, also within one millisecond, so that `expectedTs` notices each change.
      */
     private writtenBy(): { from: string; user: `system.user.${string}`; ts: number } {
-        return { from: this.objectFrom, user: this.user, ts: Date.now() };
+        this.lastWrittenTs = Math.max(Date.now(), this.lastWrittenTs + 1);
+        return { from: this.objectFrom, user: this.user, ts: this.lastWrittenTs };
     }
 
     /** Create or overwrite an object as the user of the call, marked as written over MCP */
-    private async writeObject(id: string, obj: ioBroker.SettableObject): Promise<void> {
-        await this.adapter.setForeignObjectAsync(id, { ...obj, ...this.writtenBy() }, { user: this.user });
+    private async writeObject(id: string, obj: ioBroker.SettableObject): Promise<number> {
+        const written = this.writtenBy();
+        await this.adapter.setForeignObjectAsync(id, { ...obj, ...written }, { user: this.user });
+        return written.ts;
     }
 
     /**
      * Merge a change into an object as the user of the call, marked as written over MCP. An empty change rewrites
      * the object unchanged, which restarts an instance.
      */
-    private async extendObject(id: string, change: ioBroker.PartialObject): Promise<void> {
-        await this.adapter.extendForeignObjectAsync(id, { ...change, ...this.writtenBy() }, { user: this.user });
+    private async extendObject(id: string, change: ioBroker.PartialObject): Promise<number> {
+        const written = this.writtenBy();
+        await this.adapter.extendForeignObjectAsync(id, { ...change, ...written }, { user: this.user });
+        return written.ts;
+    }
+
+    /**
+     * Throws if the object was changed or deleted since the caller read it, i.e. if its `ts` is not `expectedTs`.
+     *
+     * @param id ID of the object
+     * @param existing the object as read now
+     * @param expectedTs `ts` of the object when the caller read it; nothing is checked without it
+     */
+    private static assertUnchanged(
+        id: string,
+        existing: ioBroker.Object | null | undefined,
+        expectedTs?: number,
+    ): void {
+        if (expectedTs === undefined) {
+            return;
+        }
+        if (!existing) {
+            throw new Error(`Object "${id}" does not exist (anymore): read it again`);
+        }
+        if (existing.ts !== expectedTs) {
+            const by = existing.user || existing.from;
+            const when = existing.ts ? `${new Date(existing.ts).toISOString()}${by ? ` by ${by}` : ''}` : 'no time';
+            throw new Error(
+                `Object "${id}" was changed since it was read: its ts is ${existing.ts ?? 'not set'} ` +
+                    `(${when}), not ${expectedTs}. ` +
+                    'Read it again and redo the change on the current version',
+            );
+        }
     }
 
     /**
@@ -2585,6 +2631,7 @@ export default class McpServer {
                             data: {
                                 path,
                                 size: data.length,
+                                sha256: sha256Of(data),
                                 mimeType,
                                 ...download(fileName.split('/').pop() || 'file', data, mimeType),
                                 hint: linkHint,
@@ -2685,7 +2732,9 @@ export default class McpServer {
                         'provided common/native: each of their keys replaces the old value, the other keys stay; ' +
                         'other fields are ignored. A missing one is created from the provided object. Fields named ' +
                         'in encryptedNative (passwords) are given in plain text and stored encrypted. The protected ' +
-                        'settings of an instance (protectedNative, hidden from get_object) are kept.',
+                        'settings of an instance (protectedNative, hidden from get_object) are kept. The result has ' +
+                        'the new `ts`, the replaced values in `previous` and the keys the object did not have in ' +
+                        '`newKeys`; old passwords are not returned (`previousOmitted`).',
                     inputSchema: {
                         id: z.string().describe('Object ID'),
                         // Deliberately `looseObject` and not `record`: the MCP SDK converts the tool
@@ -2698,11 +2747,12 @@ export default class McpServer {
                         obj: z
                             .looseObject({})
                             .describe('Partial object, e.g. { "type": "state", "common": {...}, "native": {...} }'),
+                        expectedTs: z.number().int().optional().describe(EXPECTED_TS_DESCRIPTION),
                     },
                 },
-                async ({ id, obj }) => {
+                async ({ id, obj, expectedTs }) => {
                     try {
-                        const result = await this.setObject(id, obj);
+                        const result = await this.setObject(id, obj, expectedTs);
                         return ok({ ok: true, data: result });
                     } catch (e) {
                         return fail(e);
@@ -2844,7 +2894,9 @@ export default class McpServer {
                     description:
                         'Create or update a scene for the ioBroker "scenes" adapter: a named collection of ' +
                         'state/value pairs applied together (e.g. "movie night" dims lights and closes blinds). ' +
-                        'Activate the scene by setting its state to true. Requires an installed scene instance.',
+                        'Activate the scene by setting its state to true. Requires an installed scene instance. ' +
+                        'The result has the new `ts` and, when an existing scene was replaced, the old object in ' +
+                        '`previous`.',
                     inputSchema: {
                         name: z.string().describe('Scene name, becomes part of the ID (e.g. "movie_night")'),
                         members: z
@@ -2857,6 +2909,7 @@ export default class McpServer {
                             .describe('State/value pairs that define the scene'),
                         instance: z.string().optional().describe('Scene adapter instance (default "scene.0")'),
                         description: z.string().optional(),
+                        expectedTs: z.number().int().optional().describe(EXPECTED_TS_DESCRIPTION),
                     },
                 },
                 async args => {
@@ -2914,19 +2967,38 @@ export default class McpServer {
                     description:
                         `Write a file to an adapter file storage, e.g. "vis-2.0/main/vis-views.json". The content is ` +
                         `given directly or, for a large file, as the upload_id of a file uploaded via ` +
-                        `prepare_upload.${FILE_STORAGE_DOCS}`,
+                        `prepare_upload. The result has \`size\` and \`sha256\` of the previous file in \`previous\`.${
+                            FILE_STORAGE_DOCS
+                        }`,
                     inputSchema: {
                         path: z.string().describe('Path as "<adapter>/<dir>/<file>"'),
                         content: z.string().optional().describe('File content (UTF-8, or base64 when base64=true)'),
                         base64: z.boolean().optional().describe('Treat content as base64-encoded binary'),
                         upload_id: z.string().optional().describe('Id of a file uploaded via prepare_upload'),
+                        expectedSha256: z
+                            .string()
+                            .regex(/^[a-f0-9]{64}$/)
+                            .optional()
+                            .describe(
+                                '`sha256` of the file as last read: the file is not written if it was changed since',
+                            ),
                     },
                 },
-                async ({ path, content, base64, upload_id }) => {
+                async ({ path, content, base64, upload_id, expectedSha256 }) => {
                     try {
                         if ((content === undefined) === (upload_id === undefined)) {
                             throw new Error('Give either "content" or "upload_id"');
                         }
+                        const previous = await this.fileDigest(path);
+                        if (expectedSha256 !== undefined && previous?.sha256 !== expectedSha256) {
+                            throw new Error(
+                                previous
+                                    ? `File "${path}" was changed since it was read: its sha256 is ${previous.sha256}. ` +
+                                          'Read it again and redo the change on the current version'
+                                    : `File "${path}" does not exist (anymore): read it again`,
+                            );
+                        }
+                        const written = { path, created: !previous, ...(previous ? { previous } : {}) };
                         if (upload_id !== undefined) {
                             const upload = this.getUpload(upload_id);
                             const { adapterName, fileName } = McpServer.parseFilePath(path);
@@ -2934,10 +3006,10 @@ export default class McpServer {
                                 user: this.user,
                             });
                             this.removeTransfer(upload_id);
-                            return ok({ ok: true, data: { path, size: upload.size } });
+                            return ok({ ok: true, data: { ...written, size: upload.size } });
                         }
                         await this.writeFile(path, content!, base64);
-                        return ok({ ok: true, data: { path } });
+                        return ok({ ok: true, data: written });
                     } catch (e) {
                         return fail(e);
                     }
@@ -3557,7 +3629,9 @@ export default class McpServer {
                         'Create a JavaScript/TypeScript script of the javascript adapter or replace the source of ' +
                         'an existing one (a running script restarts with the new source). New scripts are created ' +
                         'disabled unless enabled=true; missing folders are created. Blockly and Rules scripts ' +
-                        'cannot be changed. Test code first with run_script.',
+                        'cannot be changed. Test code first with run_script. The result has the new `ts` and, for ' +
+                        'an existing script, the replaced `source`, `name` and `enabled` in `previous` (a large ' +
+                        'source as a download link).',
                     inputSchema: {
                         id: z.string().describe('Script id, e.g. "common.lights" (folder "common") or "lights"'),
                         source: z.string().describe('The complete source code'),
@@ -3565,12 +3639,31 @@ export default class McpServer {
                         name: z.string().optional().describe('Display name (default: last part of the id)'),
                         enabled: z.boolean().optional().describe('Start (true) or stop (false) the script'),
                         instance: z.string().optional().describe('javascript instance (default "javascript.0")'),
+                        expectedTs: z
+                            .number()
+                            .int()
+                            .optional()
+                            .describe('`ts` of the script as last read: the change is refused if it was changed since'),
                     },
                 },
                 async args => {
                     try {
                         await confirm(`Save the script "${args.id}"${args.enabled ? ' and start it' : ''}?`);
-                        return ok({ ok: true, data: await this.setScript(args) });
+                        const result = await this.setScript(args);
+                        const previous = result.previous as { source: string } | undefined;
+                        if (previous && wireSize(previous.source) > MAX_PREVIOUS_SOURCE_BYTES) {
+                            // Too large to send along: as a link, or only its size
+                            const size = Buffer.byteLength(previous.source);
+                            result.previous = canLink
+                                ? {
+                                      ...previous,
+                                      source: undefined,
+                                      size,
+                                      ...download('previous-source.js', previous.source, 'text/plain'),
+                                  }
+                                : { ...previous, source: undefined, size, sourceOmitted: true };
+                        }
+                        return ok({ ok: true, data: result });
                     } catch (e) {
                         return fail(e);
                     }
@@ -5011,6 +5104,8 @@ export default class McpServer {
         truncated: boolean;
         /** Offset for the next call to continue reading; only present when `truncated` */
         nextOffset?: number;
+        /** SHA-256 of the whole file, for `expectedSha256` of `write_file` */
+        sha256: string;
     }> {
         const { adapterName, fileName } = McpServer.parseFilePath(path);
         const data = await this.adapter.readFileAsync(adapterName, fileName, { user: this.user });
@@ -5021,10 +5116,25 @@ export default class McpServer {
         }
         const asText = !base64 && typeof file === 'string';
         const buffer = Buffer.isBuffer(file) ? file : Buffer.from(file);
-        return { path, mimeType, ...readWindow(buffer, asText, offset, length) };
+        return { path, mimeType, ...readWindow(buffer, asText, offset, length), sha256: sha256Of(buffer) };
     }
 
     /** Write a file to an adapter file storage. */
+    /** Size and SHA-256 of a file, or null if it does not exist. */
+    private async fileDigest(path: string): Promise<{ size: number; sha256: string } | null> {
+        const { adapterName, fileName } = McpServer.parseFilePath(path);
+        if (!(await this.adapter.fileExistsAsync(adapterName, fileName, { user: this.user }))) {
+            return null;
+        }
+        const data = await this.adapter.readFileAsync(adapterName, fileName, { user: this.user });
+        const file = (data as { file?: string | Buffer })?.file;
+        if (file === undefined || file === null) {
+            return null;
+        }
+        const buffer = Buffer.isBuffer(file) ? file : Buffer.from(file);
+        return { size: buffer.length, sha256: sha256Of(buffer) };
+    }
+
     private async writeFile(path: string, content: string, base64?: boolean): Promise<void> {
         const { adapterName, fileName } = McpServer.parseFilePath(path);
         const data: string | Buffer = base64 ? Buffer.from(content, 'base64') : content;
@@ -5064,13 +5174,18 @@ export default class McpServer {
      *
      * A new value of an `encryptedNative` field is encrypted, as admin stores it.
      */
-    private async setObject(id: string, obj: Partial<ioBroker.Object>): Promise<{ id: string }> {
+    private async setObject(
+        id: string,
+        obj: Partial<ioBroker.Object>,
+        expectedTs?: number,
+    ): Promise<Record<string, unknown>> {
         const existing = await this.adapter.getForeignObjectAsync(id, { user: this.user });
+        McpServer.assertUnchanged(id, existing, expectedTs);
         if (!existing) {
-            await this.writeObject(id, obj as ioBroker.Object);
-            return { id };
+            return { id, created: true, ts: await this.writeObject(id, obj as ioBroker.Object) };
         }
         const native = obj.native ? this.encryptNative(existing, obj.native) : undefined;
+        const result: Record<string, unknown> = { id, created: false, ...McpServer.previousValues(existing, obj) };
 
         if (McpServer.mayHideNative(id, existing)) {
             const change: Partial<ioBroker.Object> = {};
@@ -5082,8 +5197,8 @@ export default class McpServer {
                 McpServer.assertDeepMergeReplaces(id, 'native', existing.native, native);
                 change.native = native;
             }
-            await this.extendObject(id, change);
-            return { id };
+            result.ts = await this.extendObject(id, change);
+            return result;
         }
 
         // writeObject gives it the new from, user and ts
@@ -5094,8 +5209,45 @@ export default class McpServer {
         if (native) {
             merged.native = { ...existing.native, ...native };
         }
-        await this.writeObject(id, merged);
-        return { id };
+        result.ts = await this.writeObject(id, merged);
+        return result;
+    }
+
+    /**
+     * The values that `set_object` replaces, to undo the change: `previous` with the old value of each given key of
+     * `common` and `native`, `newKeys` with the given keys the object did not have. The old values of
+     * `encryptedNative` fields (passwords) are not returned but listed in `previousOmitted`.
+     *
+     * @param existing the object before the change
+     * @param obj the change
+     */
+    private static previousValues(existing: ioBroker.Object, obj: Partial<ioBroker.Object>): Record<string, unknown> {
+        const encrypted = (existing as { encryptedNative?: unknown }).encryptedNative;
+        const secret = new Set(Array.isArray(encrypted) ? encrypted : []);
+        const previous: Record<string, Record<string, unknown>> = {};
+        const newKeys: string[] = [];
+        const omitted: string[] = [];
+        for (const part of ['common', 'native'] as const) {
+            const given = obj[part] as Record<string, unknown> | undefined;
+            if (!given || typeof given !== 'object') {
+                continue;
+            }
+            const old = (existing[part] || {}) as Record<string, unknown>;
+            for (const key of Object.keys(given)) {
+                if (!(key in old)) {
+                    newKeys.push(`${part}.${key}`);
+                } else if (part === 'native' && secret.has(key)) {
+                    omitted.push(`${part}.${key}`);
+                } else {
+                    (previous[part] ||= {})[key] = old[key];
+                }
+            }
+        }
+        return {
+            ...(Object.keys(previous).length ? { previous } : {}),
+            ...(newKeys.length ? { newKeys } : {}),
+            ...(omitted.length ? { previousOmitted: omitted } : {}),
+        };
     }
 
     /**
@@ -5295,7 +5447,8 @@ export default class McpServer {
         members: { id: string; value: unknown }[];
         instance?: string;
         description?: string;
-    }): Promise<{ id: string; members: number }> {
+        expectedTs?: number;
+    }): Promise<Record<string, unknown>> {
         const instance = params.instance || 'scene.0';
         const instanceObj = await this.adapter.getForeignObjectAsync(`system.adapter.${instance}`, {
             user: this.user,
@@ -5336,8 +5489,10 @@ export default class McpServer {
                 burstInterval: 0,
             },
         };
-        await this.writeObject(id, sceneObj);
-        return { id, members: params.members.length };
+        const existing = await this.adapter.getForeignObjectAsync(id, { user: this.user });
+        McpServer.assertUnchanged(id, existing, params.expectedTs);
+        const ts = await this.writeObject(id, sceneObj);
+        return { id, members: params.members.length, ts, ...(existing ? { previous: existing } : {}) };
     }
 
     /**
@@ -5923,7 +6078,7 @@ export default class McpServer {
             engineType: common.engineType || 'Javascript/js',
             enabled: !!common.enabled,
             engine: (common.engine || '').replace(/^system\.adapter\./, ''),
-            ...(withSource ? { source: common.source || '' } : {}),
+            ...(withSource ? { ts: obj.ts, source: common.source || '' } : {}),
         };
     }
 
@@ -5955,9 +6110,11 @@ export default class McpServer {
         name?: string;
         enabled?: boolean;
         instance?: string;
+        expectedTs?: number;
     }): Promise<Record<string, unknown>> {
         const scriptId = McpServer.scriptId(params.id);
         const existing = await this.adapter.getForeignObjectAsync(scriptId, { user: this.user });
+        McpServer.assertUnchanged(scriptId, existing, params.expectedTs);
         if (existing && existing.type !== 'script') {
             throw new Error(`"${scriptId}" exists and is not a script`);
         }
@@ -5973,8 +6130,14 @@ export default class McpServer {
             if (params.enabled !== undefined) {
                 common.enabled = params.enabled;
             }
-            await this.extendObject(scriptId, { common });
-            return { id: scriptId, created: false };
+            const old = existing.common as Partial<ioBroker.ScriptCommon>;
+            const ts = await this.extendObject(scriptId, { common });
+            return {
+                id: scriptId,
+                created: false,
+                ts,
+                previous: { source: old.source || '', name: old.name, enabled: !!old.enabled },
+            };
         }
 
         const engine = (await this.getInstance(params.instance || 'javascript.0')).id;
@@ -5986,7 +6149,7 @@ export default class McpServer {
                 await this.writeObject(folderId, { type: 'channel', common: { name: segments[i - 1] }, native: {} });
             }
         }
-        await this.writeObject(scriptId, {
+        const ts = await this.writeObject(scriptId, {
             type: 'script',
             common: {
                 name: params.name || segments[segments.length - 1],
@@ -6000,7 +6163,7 @@ export default class McpServer {
             },
             native: {},
         } as unknown as ioBroker.ScriptObject);
-        return { id: scriptId, created: true };
+        return { id: scriptId, created: true, ts };
     }
 
     /** Enable (start) or disable (stop) a script. */

@@ -373,6 +373,7 @@ describe('file tools', () => {
         assert.equal(data.offset, 0);
         assert.equal(data.truncated, false);
         assert.equal(data.nextOffset, undefined);
+        assert.equal(data.sha256, require('node:crypto').createHash('sha256').update(data.content).digest('hex'));
     });
 
     it('read_file reads large files in chunks', async () => {
@@ -451,6 +452,32 @@ describe('file tools', () => {
             base64: true,
         });
         assert.equal(ctx.files['0_userdata.0']['folder/binary.bin'].toString('utf8'), 'binary');
+    });
+
+    it('write_file returns size and sha256 of the previous file and refuses a stale write', async () => {
+        const path = '0_userdata.0/folder/test.json';
+        const read = await callOk(ctx.mcp, 'read_file', { path });
+
+        const created = await callOk(ctx.mcp, 'write_file', { path: '0_userdata.0/folder/fresh.txt', content: 'a' });
+        assert.equal(created.created, true);
+        assert.equal(created.previous, undefined);
+
+        const data = await callOk(ctx.mcp, 'write_file', { path, content: '{}', expectedSha256: read.sha256 });
+        assert.equal(data.created, false);
+        assert.deepEqual(data.previous, { size: 17, sha256: read.sha256 });
+
+        const stale = await call(ctx.mcp, 'write_file', { path, content: '[]', expectedSha256: read.sha256 });
+        assert.equal(stale.isError, true);
+        assert.match(stale.json.error, /was changed since it was read/);
+        assert.equal(ctx.files['0_userdata.0']['folder/test.json'], '{}');
+
+        const gone = await call(ctx.mcp, 'write_file', {
+            path: '0_userdata.0/folder/nope.txt',
+            content: 'x',
+            expectedSha256: read.sha256,
+        });
+        assert.equal(gone.isError, true);
+        assert.match(gone.json.error, /does not exist/);
     });
 
     it('delete_file removes a file', async () => {
@@ -583,6 +610,71 @@ describe('writing tools', () => {
         assert.equal(ctx.objects['hue.0.light.state'].common.name, 'Renamed');
         assert.equal(ctx.objects['hue.0.light.state'].common.role, 'switch.light', 'existing common was dropped');
         assert.equal(ctx.objects['hue.0.light.state'].native.extra, 1);
+    });
+
+    it('set_object returns the replaced values and the new keys', async () => {
+        const before = structuredClone(ctx.objects['hue.0.light.state']);
+        const data = await callOk(ctx.mcp, 'set_object', {
+            id: 'hue.0.light.state',
+            obj: { common: { name: 'Renamed', role: 'switch' }, native: { extra: 1 } },
+        });
+        assert.equal(data.created, false);
+        assert.deepEqual(data.previous, { common: { name: before.common.name, role: before.common.role } });
+        assert.deepEqual(data.newKeys, ['native.extra']);
+        assert.equal(data.ts, ctx.objects['hue.0.light.state'].ts);
+    });
+
+    it('set_object does not return old passwords', async () => {
+        ctx.objects['system.adapter.hue.0'] = {
+            _id: 'system.adapter.hue.0',
+            type: 'instance',
+            common: { name: 'hue', enabled: true },
+            encryptedNative: ['user'],
+            native: { user: 'encrypted(bridge-user)', host: '192.168.1.2' },
+        };
+        const data = await callOk(ctx.mcp, 'set_object', {
+            id: 'system.adapter.hue.0',
+            obj: { native: { user: 'bridge-2', host: '192.168.1.3' } },
+        });
+        assert.deepEqual(data.previous, { native: { host: '192.168.1.2' } });
+        assert.deepEqual(data.previousOmitted, ['native.user']);
+        assert.ok(!JSON.stringify(data).includes('bridge-user'));
+    });
+
+    it('set_object refuses a change when the object was changed or deleted since it was read', async () => {
+        ctx.objects['hue.0.light.state'].ts = 1000;
+        const { object } = await callOk(ctx.mcp, 'get_object', { id: 'hue.0.light.state' });
+        assert.equal(object.ts, 1000);
+        ctx.objects['hue.0.light.state'] = {
+            ...ctx.objects['hue.0.light.state'],
+            ts: object.ts + 5,
+            user: 'system.user.someone',
+        };
+        const stale = await call(ctx.mcp, 'set_object', {
+            id: 'hue.0.light.state',
+            obj: { common: { name: 'Mine' } },
+            expectedTs: object.ts,
+        });
+        assert.equal(stale.isError, true);
+        assert.match(stale.json.error, /was changed since it was read.*system\.user\.someone/);
+        assert.notEqual(ctx.objects['hue.0.light.state'].common.name, 'Mine');
+
+        const fresh = await callOk(ctx.mcp, 'set_object', {
+            id: 'hue.0.light.state',
+            obj: { common: { name: 'Mine' } },
+            expectedTs: object.ts + 5,
+        });
+        assert.equal(ctx.objects['hue.0.light.state'].common.name, 'Mine');
+        assert.ok(fresh.ts > 0);
+
+        const gone = await call(ctx.mcp, 'set_object', {
+            id: '0_userdata.0.gone',
+            obj: { common: { name: 'x' } },
+            expectedTs: 1,
+        });
+        assert.equal(gone.isError, true);
+        assert.match(gone.json.error, /does not exist/);
+        assert.equal(ctx.objects['0_userdata.0.gone'], undefined);
     });
 
     it('set_object writes a changed object anew: from, user and ts of the old one are not kept', async () => {
@@ -792,6 +884,30 @@ describe('writing tools', () => {
         assert.equal(scene.common.engine, 'system.adapter.scene.0');
         assert.equal(scene.native.members.length, 2);
         assert.equal(scene.native.members[0].setIfTrue, true);
+    });
+
+    it('create_scene returns the replaced scene and refuses a stale change', async () => {
+        const first = await callOk(ctx.mcp, 'create_scene', {
+            name: 'evening',
+            members: [{ id: 'hue.0.light.state', value: true }],
+        });
+        assert.equal(first.previous, undefined);
+        const old = structuredClone(ctx.objects['scene.0.evening']);
+
+        const second = await callOk(ctx.mcp, 'create_scene', {
+            name: 'evening',
+            members: [{ id: 'hue.0.light.state', value: false }],
+            expectedTs: first.ts,
+        });
+        assert.deepEqual(second.previous, old);
+
+        const stale = await call(ctx.mcp, 'create_scene', {
+            name: 'evening',
+            members: [],
+            expectedTs: first.ts,
+        });
+        assert.equal(stale.isError, true);
+        assert.equal(ctx.objects['scene.0.evening'].native.members.length, 1);
     });
 
     it('create_scene fails when the scene instance is missing', async () => {
@@ -1455,7 +1571,10 @@ describe('scripts', () => {
 
     it('set_script creates a disabled script with its folders', async () => {
         const data = await callOk(ctx.mcp, 'set_script', { id: 'garden.water pump', source: 'log(1);' });
-        assert.deepEqual(data, { id: 'script.js.garden.water_pump', created: true });
+        assert.equal(data.id, 'script.js.garden.water_pump');
+        assert.equal(data.created, true);
+        assert.equal(data.ts, ctx.objects['script.js.garden.water_pump'].ts);
+        assert.equal(data.previous, undefined);
         assert.equal(ctx.objects['script.js.garden'].type, 'channel');
         const common = ctx.objects['script.js.garden.water_pump'].common;
         assert.equal(common.enabled, false);
@@ -1472,6 +1591,47 @@ describe('scripts', () => {
         const result = await call(ctx.mcp, 'set_script', { id: 'common.blocks', source: 'x' });
         assert.equal(result.isError, true);
         assert.match(result.json.error, /Blockly/);
+    });
+
+    it('set_script returns the previous version and refuses a stale change', async () => {
+        ctx.objects['script.js.common.lights'].ts = 1000;
+        const read = await callOk(ctx.mcp, 'get_script', { id: 'common.lights' });
+        assert.equal(read.ts, 1000);
+
+        const data = await callOk(ctx.mcp, 'set_script', {
+            id: 'common.lights',
+            source: 'log("off");',
+            expectedTs: read.ts,
+        });
+        assert.equal(data.created, false);
+        assert.deepEqual(data.previous, { source: 'log("on");', name: read.name, enabled: true });
+        assert.equal(data.ts, ctx.objects['script.js.common.lights'].ts);
+
+        // the script was changed since `read`: refused, nothing written
+        const stale = await call(ctx.mcp, 'set_script', {
+            id: 'common.lights',
+            source: 'log("stale");',
+            expectedTs: read.ts,
+        });
+        assert.equal(stale.isError, true);
+        assert.match(stale.json.error, /was changed since it was read/);
+        assert.equal(ctx.objects['script.js.common.lights'].common.source, 'log("off");');
+
+        // undo with the previous source and the new ts
+        await callOk(ctx.mcp, 'set_script', {
+            id: 'common.lights',
+            source: data.previous.source,
+            expectedTs: data.ts,
+        });
+        assert.equal(ctx.objects['script.js.common.lights'].common.source, 'log("on");');
+    });
+
+    it('set_script gives only the size of a previous source too large to send along', async () => {
+        ctx.objects['script.js.common.lights'].common.source = `// ${'x'.repeat(300 * 1024)}`;
+        const data = await callOk(ctx.mcp, 'set_script', { id: 'common.lights', source: 'log(1);' });
+        assert.equal(data.previous.source, undefined);
+        assert.equal(data.previous.size, 300 * 1024 + 3);
+        assert.equal(data.previous.sourceOmitted, true);
     });
 
     it('enable_script and delete_script', async () => {
