@@ -406,6 +406,16 @@ function createMockAdapter() {
             return Promise.resolve(states[id] ? { ...states[id] } : null);
         },
         getForeignStatesAsync(pattern, options) {
+            if (Array.isArray(pattern)) {
+                // Like js-controller: a list of IDs gives the states that exist
+                const result = {};
+                for (const id of pattern) {
+                    if (states[id]) {
+                        result[id] = { ...states[id] };
+                    }
+                }
+                return Promise.resolve(result);
+            }
             const regExp = patternToRegExp(pattern);
             // Like js-controller: only the states of state objects, all states only in maintenance mode for admin
             const all = !!(options && options.maintenance && options.user === 'system.user.admin');

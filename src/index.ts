@@ -305,6 +305,47 @@ function checkJavaScriptSyntax(source: string): ScriptProblem[] {
         return [{ severity: 'error', line, column, message, sourceLine: sourceLines[line - 1] ?? '' }];
     }
 }
+/** What `diagnose` checks. `orphans` reads every state, so it is only checked when asked for. */
+const DIAGNOSIS_SCOPES = [
+    'instances',
+    'devices',
+    'aliases',
+    'scripts',
+    'enums',
+    'custom',
+    'hosts',
+    'backup',
+    'notifications',
+    'logs',
+    'orphans',
+] as const;
+type DiagnosisScope = (typeof DIAGNOSIS_SCOPES)[number];
+
+/** A problem found by `diagnose` */
+interface Finding {
+    severity: 'error' | 'warning' | 'info';
+    scope: DiagnosisScope;
+    /** The object, instance or host it is about */
+    id?: string;
+    message: string;
+    /** More details, e.g. the last log line */
+    details?: string;
+}
+
+/** Roles of the states that are true when a device cannot be reached */
+const UNREACH_ROLES = ['indicator.maintenance.unreach', 'indicator.unreach'];
+/** Roles of the states that are false when a device cannot be reached (e.g. `available` of zigbee, `online` of shelly) */
+const REACHABLE_ROLES = ['indicator.reachable'];
+/** Roles of the states that tell that the battery of a device is low */
+const LOWBAT_ROLES = ['indicator.maintenance.lowbat', 'indicator.lowbat'];
+/** An ioBroker backup older than this is reported */
+const BACKUP_MAX_AGE_DAYS = 7;
+/** Errors in the log of this many last hours are reported */
+const LOG_ERROR_HOURS = 24;
+/** A host that uses more of its memory is reported */
+const MEMORY_WARNING_PERCENT = 90;
+/** Free disk space below this share is reported, if the host has no `diskWarning` */
+const DEFAULT_DISK_WARNING_PERCENT = 5;
 
 /** Loose view over an object's `common` for cross-type metadata access. */
 type AnyCommon = {
@@ -3224,6 +3265,48 @@ export default class McpServer {
         );
 
         server.registerTool(
+            'diagnose',
+            {
+                title: 'Find problems of the installation',
+                annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+                description:
+                    'Find common problems of the installation in one call: instances that are enabled but do not ' +
+                    'run or are not connected, unreachable devices and low batteries, aliases that point to ' +
+                    'missing objects, scripts stopped by an error or whose javascript instance does not run, ' +
+                    'members of rooms and functions that no longer exist, settings for instances that no longer ' +
+                    'exist (e.g. history), hosts that do not run or are low on disk space or memory, missing or ' +
+                    `old backups (backitup, older than ${BACKUP_MAX_AGE_DAYS} days), system notifications and ` +
+                    `the errors in the log of the last ${LOG_ERROR_HOURS} hours. Each finding has severity ` +
+                    '(error, warning, info), scope, the ID it is about and a message; sorted by severity. ' +
+                    '`scope` limits the checks; "orphans" (states without object, reads every state) is only ' +
+                    'checked when named.',
+                inputSchema: {
+                    scope: z
+                        .array(z.enum(DIAGNOSIS_SCOPES))
+                        .optional()
+                        .describe('Only these checks (default: all but "orphans")'),
+                    offset: offsetSchema,
+                },
+            },
+            async ({ scope, offset }) => {
+                try {
+                    const result = await this.diagnose(scope || []);
+                    const page = fitItems(result.findings, offset);
+                    return ok({
+                        ok: true,
+                        data: {
+                            ...result,
+                            findings: page.items,
+                            ...pageInfo(page, result.findings, 'findings.json'),
+                        },
+                    });
+                } catch (e) {
+                    return fail(e);
+                }
+            },
+        );
+
+        server.registerTool(
             'list_scripts',
             {
                 title: 'List scripts',
@@ -6092,6 +6175,411 @@ export default class McpServer {
             this.adapter.log.debug(`Cannot read the repository file "${entry.file}": ${(e as Error).message}`);
             return null;
         }
+    }
+
+    /**
+     * Find common problems of the installation. A check that fails is named in `failed`, the others still run.
+     *
+     * @param scopes the checks to run; none: all but "orphans"
+     */
+    private async diagnose(scopes: DiagnosisScope[]): Promise<{
+        checked: DiagnosisScope[];
+        summary: Record<Finding['severity'], number>;
+        findings: Finding[];
+        failed?: { scope: DiagnosisScope; error: string }[];
+    }> {
+        const wanted = scopes.length ? [...new Set(scopes)] : DIAGNOSIS_SCOPES.filter(scope => scope !== 'orphans');
+        const objects = new Map<string, ioBroker.Object>();
+        if (wanted.some(scope => !['notifications', 'logs', 'orphans'].includes(scope))) {
+            const list = await this.adapter.getObjectListAsync(
+                { startkey: '', endkey: '\u9999' },
+                { sorted: true, user: this.user },
+            );
+            for (const row of list.rows) {
+                if (row.value?._id) {
+                    objects.set(row.value._id, row.value);
+                }
+            }
+        }
+        const checks: Record<DiagnosisScope, () => Promise<Finding[]>> = {
+            instances: () => this.diagnoseInstances(objects),
+            devices: () => this.diagnoseDevices(objects),
+            aliases: () => Promise.resolve(McpServer.diagnoseAliases(objects)),
+            scripts: () => this.diagnoseScripts(objects),
+            enums: () => Promise.resolve(this.diagnoseEnums(objects)),
+            custom: () => Promise.resolve(McpServer.diagnoseCustom(objects)),
+            hosts: () => this.diagnoseHosts(objects),
+            backup: () => this.diagnoseBackup(objects),
+            notifications: () => this.diagnoseNotifications(),
+            logs: () => this.diagnoseLogs(),
+            orphans: () => this.diagnoseOrphans(),
+        };
+        const findings: Finding[] = [];
+        const failed: { scope: DiagnosisScope; error: string }[] = [];
+        for (const scope of wanted) {
+            try {
+                findings.push(...(await checks[scope]()));
+            } catch (e) {
+                failed.push({ scope, error: e instanceof Error ? e.message : String(e) });
+            }
+        }
+        const order: Record<Finding['severity'], number> = { error: 0, warning: 1, info: 2 };
+        findings.sort((a, b) => order[a.severity] - order[b.severity]);
+        const summary = { error: 0, warning: 0, info: 0 };
+        for (const finding of findings) {
+            summary[finding.severity]++;
+        }
+        return { checked: wanted, summary, findings, ...(failed.length ? { failed } : {}) };
+    }
+
+    /** The states of the given IDs, read in parts; a missing state is absent from the result. */
+    private async readStates(ids: string[]): Promise<Record<string, ioBroker.State | null | undefined>> {
+        const result: Record<string, ioBroker.State | null | undefined> = {};
+        for (let i = 0; i < ids.length; i += 500) {
+            Object.assign(result, await this.adapter.getForeignStatesAsync(ids.slice(i, i + 500), { user: this.user }));
+        }
+        return result;
+    }
+
+    /** Whether the instance of an object ID (e.g. "hue.0" of "hue.0.light.state") is enabled; true if unknown. */
+    private static instanceEnabled(objects: Map<string, ioBroker.Object>, id: string): boolean {
+        const instance = id.match(/^([^.]+\.\d+)\./)?.[1];
+        const obj = instance ? objects.get(`system.adapter.${instance}`) : undefined;
+        return obj?.type !== 'instance' || !!obj.common?.enabled;
+    }
+
+    /** The name of the device, channel or object an ID belongs to, e.g. for "zigbee.0.00158d.available". */
+    private deviceName(objects: Map<string, ioBroker.Object>, id: string): string {
+        const parts = id.split('.');
+        for (let length = parts.length - 1; length > 2; length--) {
+            const parent = objects.get(parts.slice(0, length).join('.'));
+            if (parent && (parent.type === 'device' || parent.type === 'channel')) {
+                const name = this.getName(parent.common?.name);
+                return name ? `${name} (${parent._id})` : parent._id;
+            }
+        }
+        const name = this.getName(objects.get(id)?.common?.name);
+        return name ? `${name} (${id})` : id;
+    }
+
+    /** Enabled instances that do not run (daemons) or report no connection to their device or service. */
+    private async diagnoseInstances(objects: Map<string, ioBroker.Object>): Promise<Finding[]> {
+        const instances = [...objects.values()].filter(obj => obj.type === 'instance' && obj.common?.enabled);
+        const states = await this.readStates(
+            instances.flatMap(obj => [
+                `${obj._id}.alive`,
+                `${obj._id.replace(/^system\.adapter\./, '')}.info.connection`,
+            ]),
+        );
+        const findings: Finding[] = [];
+        for (const obj of instances) {
+            const id = obj._id.replace(/^system\.adapter\./, '');
+            const alive = !!states[`${obj._id}.alive`]?.val;
+            const mode = (obj.common as ioBroker.InstanceCommon).mode || 'daemon';
+            if (mode === 'daemon' && !alive) {
+                findings.push({
+                    severity: 'error',
+                    scope: 'instances',
+                    id,
+                    message: `${id} is enabled but does not run`,
+                });
+            } else if (alive && states[`${id}.info.connection`]?.val === false) {
+                findings.push({
+                    severity: 'warning',
+                    scope: 'instances',
+                    id,
+                    message: `${id} runs but is not connected to its device or service`,
+                });
+            }
+        }
+        return findings;
+    }
+
+    /**
+     * Devices that cannot be reached or whose battery is low, of enabled instances. The `info` states of an instance
+     * (e.g. `info.connection`) are left out: they tell about the instance, which {@link diagnoseInstances} checks.
+     */
+    private async diagnoseDevices(objects: Map<string, ioBroker.Object>): Promise<Finding[]> {
+        const roles = [...UNREACH_ROLES, ...REACHABLE_ROLES, ...LOWBAT_ROLES];
+        const indicators = [...objects.values()].filter(
+            obj =>
+                obj.type === 'state' &&
+                roles.includes(obj.common?.role) &&
+                !/^[^.]+\.\d+\.info\./.test(obj._id) &&
+                McpServer.instanceEnabled(objects, obj._id),
+        );
+        const states = await this.readStates(indicators.map(obj => obj._id));
+        const findings: Finding[] = [];
+        for (const obj of indicators) {
+            const val = states[obj._id]?.val;
+            if (val === undefined || val === null) {
+                continue;
+            }
+            const set = val === true || val === 1 || val === 'true';
+            const role = obj.common.role as string;
+            const reachable = REACHABLE_ROLES.includes(role);
+            if (reachable ? set : !set) {
+                continue;
+            }
+            const unreach = reachable || UNREACH_ROLES.includes(role);
+            findings.push({
+                severity: 'warning',
+                scope: 'devices',
+                id: obj._id,
+                message: `${this.deviceName(objects, obj._id)}: ${unreach ? 'cannot be reached' : 'battery is low'}`,
+            });
+        }
+        return findings;
+    }
+
+    /** Aliases whose target (or read/write target) does not exist. */
+    private static diagnoseAliases(objects: Map<string, ioBroker.Object>): Finding[] {
+        const findings: Finding[] = [];
+        for (const obj of objects.values()) {
+            const target = (obj.common as { alias?: { id?: string | { read?: string; write?: string } } })?.alias?.id;
+            if (!obj._id.startsWith('alias.') || !target) {
+                continue;
+            }
+            const targets = typeof target === 'string' ? [target] : [target.read, target.write];
+            for (const id of new Set(targets.filter((one): one is string => !!one))) {
+                if (!objects.has(id)) {
+                    findings.push({
+                        severity: 'error',
+                        scope: 'aliases',
+                        id: obj._id,
+                        message: `The alias ${obj._id} points to ${id}, which does not exist`,
+                    });
+                }
+            }
+        }
+        return findings;
+    }
+
+    /** Enabled scripts that had an error, or whose javascript instance does not run. */
+    private async diagnoseScripts(objects: Map<string, ioBroker.Object>): Promise<Finding[]> {
+        const scripts = [...objects.values()].filter(
+            obj => obj.type === 'script' && obj.common?.enabled && (obj.common as ioBroker.ScriptCommon).engine,
+        );
+        // The javascript instance sets `scriptProblem.<id without script.js.>` on an error at the start or in a callback
+        const problemId = (obj: ioBroker.Object): string =>
+            `${(obj.common as ioBroker.ScriptCommon).engine.replace(/^system\.adapter\./, '')}.scriptProblem.${obj._id.replace(/^script\.js\./, '')}`;
+        const engines = [...new Set(scripts.map(obj => (obj.common as ioBroker.ScriptCommon).engine))];
+        const states = await this.readStates([...scripts.map(problemId), ...engines.map(engine => `${engine}.alive`)]);
+        const findings: Finding[] = [];
+        for (const obj of scripts) {
+            const engine = (obj.common as ioBroker.ScriptCommon).engine;
+            const name = this.getName(obj.common.name) || obj._id;
+            const instance = engine.replace(/^system\.adapter\./, '');
+            if (!objects.get(engine)?.common?.enabled || !states[`${engine}.alive`]?.val) {
+                findings.push({
+                    severity: 'warning',
+                    scope: 'scripts',
+                    id: obj._id,
+                    message: `The script "${name}" is enabled, but its instance ${instance} does not run`,
+                });
+            } else if (states[problemId(obj)]?.val === true) {
+                findings.push({
+                    severity: 'error',
+                    scope: 'scripts',
+                    id: obj._id,
+                    message: `The script "${name}" had an error, at its start or in a callback (see the log of ${instance})`,
+                });
+            }
+        }
+        return findings;
+    }
+
+    /** Members of rooms and functions that no longer exist. */
+    private diagnoseEnums(objects: Map<string, ioBroker.Object>): Finding[] {
+        const findings: Finding[] = [];
+        for (const obj of objects.values()) {
+            if (obj.type !== 'enum' || !/^enum\.(rooms|functions)\./.test(obj._id)) {
+                continue;
+            }
+            const name = this.getName(obj.common?.name) || obj._id;
+            for (const member of ((obj.common as ioBroker.EnumCommon).members || []).filter(id => !objects.has(id))) {
+                findings.push({
+                    severity: 'warning',
+                    scope: 'enums',
+                    id: obj._id,
+                    message: `"${name}" lists ${member}, which does not exist`,
+                });
+            }
+        }
+        return findings;
+    }
+
+    /** Settings (`common.custom`) for instances that no longer exist, one finding per instance. */
+    private static diagnoseCustom(objects: Map<string, ioBroker.Object>): Finding[] {
+        const missing = new Map<string, string[]>();
+        for (const obj of objects.values()) {
+            const custom = (obj.common as { custom?: Record<string, unknown> } | undefined)?.custom;
+            if (!custom || typeof custom !== 'object') {
+                continue;
+            }
+            for (const [instance, settings] of Object.entries(custom)) {
+                const enabled = (settings as { enabled?: unknown } | null)?.enabled !== false;
+                if (settings && enabled && !objects.has(`system.adapter.${instance}`)) {
+                    missing.set(instance, [...(missing.get(instance) || []), obj._id]);
+                }
+            }
+        }
+        return [...missing].map(([instance, ids]) => ({
+            severity: 'warning',
+            scope: 'custom',
+            id: instance,
+            message: `${ids.length} object(s) have settings for ${instance}, which does not exist`,
+            details: ids.slice(0, 10).join(', ') + (ids.length > 10 ? ', ...' : ''),
+        }));
+    }
+
+    /** Hosts that do not run, or are low on disk space or memory. */
+    private async diagnoseHosts(objects: Map<string, ioBroker.Object>): Promise<Finding[]> {
+        const hosts = [...objects.values()].filter(obj => obj.type === 'host');
+        const states = await this.readStates(
+            hosts.flatMap(obj =>
+                ['alive', 'diskFree', 'diskSize', 'diskWarning', 'mem'].map(name => `${obj._id}.${name}`),
+            ),
+        );
+        const findings: Finding[] = [];
+        for (const obj of hosts) {
+            const host = obj.common?.name || obj._id.replace(/^system\.host\./, '');
+            const value = (name: string): number | undefined => {
+                const val = states[`${obj._id}.${name}`]?.val;
+                return typeof val === 'number' ? val : typeof val === 'string' && val ? Number(val) : undefined;
+            };
+            if (!states[`${obj._id}.alive`]?.val) {
+                findings.push({
+                    severity: 'error',
+                    scope: 'hosts',
+                    id: obj._id,
+                    message: `The host ${host} does not run`,
+                });
+                continue;
+            }
+            const free = value('diskFree');
+            const size = value('diskSize');
+            const warning = value('diskWarning') || DEFAULT_DISK_WARNING_PERCENT;
+            if (free !== undefined && size) {
+                const percent = (free / size) * 100;
+                if (percent < warning) {
+                    findings.push({
+                        severity: 'warning',
+                        scope: 'hosts',
+                        id: obj._id,
+                        message: `Only ${Math.round(percent * 10) / 10} % (${Math.round(free)} MB) of the disk of ${host} are free`,
+                    });
+                }
+            }
+            const mem = value('mem');
+            if (mem !== undefined && mem >= MEMORY_WARNING_PERCENT) {
+                findings.push({
+                    severity: 'warning',
+                    scope: 'hosts',
+                    id: obj._id,
+                    message: `${host} uses ${Math.round(mem)} % of its memory`,
+                });
+            }
+        }
+        return findings;
+    }
+
+    /** Whether the backup adapter (backitup) is there, enabled and made an ioBroker backup recently. */
+    private async diagnoseBackup(objects: Map<string, ioBroker.Object>): Promise<Finding[]> {
+        const instances = [...objects.values()].filter(
+            obj => obj.type === 'instance' && obj._id.startsWith('system.adapter.backitup.'),
+        );
+        if (!instances.length) {
+            return [{ severity: 'info', scope: 'backup', message: 'No backup adapter (backitup) is installed' }];
+        }
+        const enabled = instances.filter(obj => obj.common?.enabled);
+        if (!enabled.length) {
+            return [
+                {
+                    severity: 'warning',
+                    scope: 'backup',
+                    id: instances[0]._id.replace(/^system\.adapter\./, ''),
+                    message: 'The backup adapter (backitup) is installed, but no instance is enabled',
+                },
+            ];
+        }
+        const ids = enabled.map(obj => `${obj._id.replace(/^system\.adapter\./, '')}.history.iobrokerLastTime`);
+        const states = await this.readStates(ids);
+        // The state holds a text for display; when it was written is the time of the backup
+        const last = Math.max(0, ...ids.map(id => states[id]?.ts || 0));
+        if (!last) {
+            return [{ severity: 'warning', scope: 'backup', message: 'No ioBroker backup was made yet (backitup)' }];
+        }
+        const days = Math.floor((Date.now() - last) / 86_400_000);
+        if (days >= BACKUP_MAX_AGE_DAYS) {
+            return [
+                {
+                    severity: 'warning',
+                    scope: 'backup',
+                    message: `The last ioBroker backup is ${days} days old (${new Date(last).toISOString()})`,
+                },
+            ];
+        }
+        return [];
+    }
+
+    /** The system notifications of the hosts. */
+    private async diagnoseNotifications(): Promise<Finding[]> {
+        return (await this.listNotifications({})).map(entry => {
+            const messages = entry.messages as { message: string; ts: number }[];
+            return {
+                severity: entry.severity === 'alert' ? 'error' : entry.severity === 'notify' ? 'warning' : 'info',
+                scope: 'notifications',
+                id: (entry.instance as string) || (entry.host as string),
+                message: `${entry.name as string}: ${messages[messages.length - 1]?.message ?? ''}`,
+                ...(messages.length > 1 ? { details: `${messages.length} messages` } : {}),
+            };
+        });
+    }
+
+    /** The sources that logged errors in the last hours, with their count and last message. */
+    private async diagnoseLogs(): Promise<Finding[]> {
+        const { logs } = await this.getLogs({
+            level: ['error'],
+            from_ts: Date.now() - LOG_ERROR_HOURS * 3_600_000,
+            limit: 2000,
+        });
+        const sources = new Map<string, { count: number; last: string }>();
+        for (const log of logs) {
+            const source = (log.source as string) || 'unknown';
+            const entry = sources.get(source) || { count: 0, last: '' };
+            entry.count++;
+            // without the source and its process ID in front, e.g. "hue.0 (1235) "
+            entry.last = ((log.message as string) || '').replace(/^\S+ \(\d+\) /, '');
+            sources.set(source, entry);
+        }
+        return [...sources].map(([source, { count, last }]) => ({
+            severity: 'warning',
+            scope: 'logs',
+            id: source,
+            message: `${source} logged ${count} error(s) in the last ${LOG_ERROR_HOURS} hours`,
+            details: last.length > 300 ? `${last.slice(0, 300)}...` : last,
+        }));
+    }
+
+    /** States without object (left over from deleted objects or instances). */
+    private async diagnoseOrphans(): Promise<Finding[]> {
+        const { orphans } = await this.findOrphanStates('*');
+        if (!orphans.length) {
+            return [];
+        }
+        return [
+            {
+                severity: 'info',
+                scope: 'orphans',
+                message: `${orphans.length} state(s) have no object`,
+                details:
+                    orphans
+                        .slice(0, 10)
+                        .map(orphan => orphan.id)
+                        .join(', ') + (orphans.length > 10 ? ', ...' : ''),
+            },
+        ];
     }
 
     /** Read the current notifications of one or all hosts, one entry per category and instance. */
