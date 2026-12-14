@@ -392,7 +392,7 @@ client calls it and its result is verified:
     Placeholder for the next version (at the beginning of the line):
     ### **WORK IN PROGRESS**
 -->
-### **WORK IN PROGRESS**
+### 1.12.0 (2026-12-14)
 * (@GermanBluefox) `list_adapter_updates` returns the release notes of the versions between the installed and the available one and what the available version requires (Node.js, js-controller, other adapters), with the new options `adapter`, `news`, `language` and `offset` (#38)
 * (@GermanBluefox) Notes of the administrator about the installation (`installationNotes`, up to 2000 characters) are offered as the prompt `installation_notes` and the resource `iobnotes://installation` (#37)
 * (@GermanBluefox) `set_object`, `set_script`, `create_scene` and `write_file` return what they replaced (`previous`; old passwords are not returned) and the new `ts`, so a change can be undone; with `expectedTs` (`expectedSha256` for files) they refuse to overwrite a change made since the object or file was read. `get_script` returns `ts`, `read_file` returns `sha256` (#36)
