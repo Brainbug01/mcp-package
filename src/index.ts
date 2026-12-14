@@ -156,6 +156,10 @@ const STATE_POLL_INTERVAL = 250;
 const UPLOAD_STATE = /^system\.adapter\.[^.]+\.upload$/;
 /** How many IDs the confirmation of `delete_orphan_states` names. */
 const CONFIRM_ID_COUNT = 10;
+/** Maximum length of the installation notes of the administrator. */
+const MAX_INSTALLATION_NOTES = 2000;
+/** URI of the resource with the installation notes. */
+const INSTALLATION_NOTES_URI = 'iobnotes://installation';
 
 /** A state without object, as `find_orphan_states` reports it. */
 interface OrphanState {
@@ -590,6 +594,8 @@ export default class McpServer {
              * `info` of the mcp instance, e.g. `mcp.0.info`, also as a web extension. Only with an HTTP endpoint.
              */
             activityStates?: string | false;
+            /** Notes of the administrator about the installation; overrides `installationNotes` of the config. */
+            installationNotes?: string;
         } & Partial<McpPermissions>,
         adapter: ioBroker.Adapter,
         instanceSettings: ioBroker.InstanceObject | null,
@@ -641,6 +647,13 @@ export default class McpServer {
         // Confirmations via elicitation are on unless turned off explicitly
         this.config.confirmDangerous = this.config.confirmDangerous !== false;
         this.config.transferLinks = this.config.transferLinks !== false;
+        const notes = String(webSettings.installationNotes ?? this.config.installationNotes ?? '').trim();
+        if (notes.length > MAX_INSTALLATION_NOTES) {
+            adapter.log.warn(
+                `The installation notes have ${notes.length} characters, only the first ${MAX_INSTALLATION_NOTES} are used`,
+            );
+        }
+        this.config.installationNotes = notes.slice(0, MAX_INSTALLATION_NOTES);
         if (!this.app) {
             this.linksUnavailableReason = 'Links need the HTTP server of MCP, they are not available in this mode';
         } else if (!this.config.transferLinks) {
@@ -927,6 +940,7 @@ export default class McpServer {
             adapter: ioBroker.Adapter;
             defaultUser?: `system.user.${string}`;
             language?: ioBroker.Languages;
+            installationNotes?: string;
         } & Partial<McpPermissions>,
     ): McpServer {
         const { adapter, ...settings } = options;
@@ -3771,6 +3785,39 @@ export default class McpServer {
                 ],
             }),
         );
+
+        // Notes of the administrator about the installation, for the user to add to the conversation
+        const installationNotes = this.config.installationNotes;
+        if (installationNotes) {
+            server.registerPrompt(
+                'installation_notes',
+                {
+                    title: 'Notes about this installation',
+                    description: 'The notes of the administrator about this ioBroker installation',
+                },
+                () => ({
+                    messages: [
+                        {
+                            role: 'user',
+                            content: {
+                                type: 'text',
+                                text: `Notes of the administrator about this ioBroker installation:\n\n${installationNotes}`,
+                            },
+                        },
+                    ],
+                }),
+            );
+            server.registerResource(
+                'installation_notes',
+                INSTALLATION_NOTES_URI,
+                {
+                    title: 'Notes about this installation',
+                    description: 'The notes of the administrator about this ioBroker installation',
+                    mimeType: 'text/plain',
+                },
+                uri => ({ contents: [{ uri: uri.href, mimeType: 'text/plain', text: installationNotes }] }),
+            );
+        }
 
         // --- Resources: expose states and objects via the canonical ioBroker URI scheme ---
         // States as `iobstate://<id>`, objects as `iobobject://<id>`. On change the server pushes a

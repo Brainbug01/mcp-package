@@ -2139,6 +2139,48 @@ describe('prompts and confirmations', () => {
             await ctx.close();
         }
     });
+
+    it('offers the installation notes of the administrator as prompt and resource', async () => {
+        const notes = 'The garden lights are in room "Terrace". Never switch the freezer.';
+        const ctx = await connect({ action: 'decline' }, { installationNotes: `  ${notes}\n` });
+        try {
+            const { prompts } = await ctx.client.listPrompts();
+            assert.ok(prompts.some(prompt => prompt.name === 'installation_notes'));
+            const prompt = await ctx.client.getPrompt({ name: 'installation_notes' });
+            assert.equal(prompt.messages[0].role, 'user');
+            assert.ok(prompt.messages[0].content.text.endsWith(`\n\n${notes}`));
+
+            const { resources } = await ctx.client.listResources();
+            assert.deepEqual(
+                resources.map(resource => resource.uri),
+                ['iobnotes://installation'],
+            );
+            const resource = await ctx.client.readResource({ uri: 'iobnotes://installation' });
+            assert.equal(resource.contents[0].text, notes);
+        } finally {
+            await ctx.close();
+        }
+    });
+
+    it('offers no installation notes when there are none, and cuts long ones', async () => {
+        const empty = await connect({ action: 'decline' }, { installationNotes: '   ' });
+        try {
+            const { prompts } = await empty.client.listPrompts();
+            assert.ok(!prompts.some(prompt => prompt.name === 'installation_notes'));
+            assert.deepEqual((await empty.client.listResources()).resources, []);
+        } finally {
+            await empty.close();
+        }
+
+        const long = await connect({ action: 'decline' }, { installationNotes: 'x'.repeat(2500) });
+        try {
+            const resource = await long.client.readResource({ uri: 'iobnotes://installation' });
+            assert.equal(resource.contents[0].text.length, 2000);
+            assert.ok(long.mock.logged.some(line => line.level === 'warn' && /2500 characters/.test(line.message)));
+        } finally {
+            await long.close();
+        }
+    });
 });
 
 describe('large results', () => {

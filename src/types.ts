@@ -56,6 +56,12 @@ export interface McpConfig {
      * Useful for clients that can run shell commands, e.g. Claude Code.
      */
     transferLinks?: boolean;
+    /**
+     * Notes of the administrator about the installation (naming conventions, what not to touch, ...), up to
+     * 2000 characters. Offered to MCP clients as the prompt `installation_notes` and the resource
+     * `iobnotes://installation`. Empty (default): neither is offered.
+     */
+    installationNotes?: string;
     certPublic: string;
     certPrivate: string;
     certChained: string;

@@ -188,6 +188,14 @@ on the host: they send the same `from` and `user` with `cmdExec`, and a js-contr
 write them (an older one writes `system.host.<host>.cli`). A deleted object has no author, and state values keep
 `from` of the instance.
 
+### Installation notes
+- **Notes about this installation**: free text of the administrator (up to 2000 characters), e.g. naming
+  conventions, which adapter is the source of truth for what, rooms or devices with a special meaning, or what
+  must not be touched. MCP clients get it as the prompt `installation_notes` and the resource
+  `iobnotes://installation`; the user decides to add it to a conversation. Every user who can connect to the MCP
+  server can read it, so it must not contain secrets. Empty: neither is offered. Embedders pass
+  `installationNotes`.
+
 ### SSL/TLS Configuration
 - **Enable HTTPS**: Enable HTTPS/SSL for secure connections
 - **Public Certificate**: Path to the public certificate file
@@ -304,6 +312,8 @@ MCP clients offer these as ready-made commands (e.g. as slash commands):
   connectivity and available updates.
 - `room_overview` (`room`) - summary of the devices of a room and anything unusual.
 - `create_automation` (`description`) - turn a description into a script for the javascript adapter.
+- `installation_notes` - the notes of the administrator about the installation (only if there are any, see
+  [Installation notes](#installation-notes)).
 
 ### Resources & live updates (SSE)
 
@@ -317,6 +327,8 @@ can read and **subscribe** to them. The server pushes changes over the Streamabl
 - Logs: `ioblog://all` (every source) or `ioblog://<source>` (e.g. `ioblog://admin.0`) – `resources/read`
   returns the recent log lines (`{ source, logs: [{ ts, level, source, message }] }`). Subscribing enables
   log forwarding for the adapter; each new matching line triggers a `notifications/resources/updated`.
+- Installation notes: `iobnotes://installation` - the notes of the administrator as plain text (only if there are
+  any, see [Installation notes](#installation-notes)).
 - `resources/subscribe` subscribes to the underlying ioBroker state/object/log; on every change the client
   receives a `notifications/resources/updated` for that URI and re-reads it. `resources/unsubscribe` stops it.
 
@@ -369,6 +381,7 @@ client calls it and its result is verified:
 -->
 ### **WORK IN PROGRESS**
 * (@GermanBluefox) `list_adapter_updates` returns the release notes of the versions between the installed and the available one and what the available version requires (Node.js, js-controller, other adapters), with the new options `adapter`, `news`, `language` and `offset` (#38)
+* (@GermanBluefox) Notes of the administrator about the installation (`installationNotes`, up to 2000 characters) are offered as the prompt `installation_notes` and the resource `iobnotes://installation` (#37)
 
 ### 1.11.2 (2026-12-13)
 * (@GermanBluefox) Tool descriptions only describe the tools: no more instructions to the model (`ping_host`) and no curl commands (`read_file`, `prepare_upload`), as the Claude connector directory requires
