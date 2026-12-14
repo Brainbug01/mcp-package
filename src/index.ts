@@ -202,6 +202,59 @@ function getText(text: ioBroker.StringOrTranslated | undefined, language: ioBrok
     return text[language] || text.en || '';
 }
 
+/**
+ * The release notes of an adapter (`news` of its repository entry) for the versions after `installed` up to
+ * `available`, newest first. `newsComplete` tells whether the notes reach back to the installed version: the
+ * repository keeps only the notes of the last versions.
+ *
+ * @param news `news` of the repository entry: version -> text or translations
+ * @param installed the installed version
+ * @param available the version in the repository
+ * @param language language of the texts
+ */
+function releaseNotes(
+    news: Record<string, ioBroker.StringOrTranslated> | undefined,
+    installed: string,
+    available: string,
+    language: ioBroker.Languages,
+): { news: { version: string; text: string }[]; newsComplete: boolean } {
+    const versions = news && typeof news === 'object' ? Object.keys(news) : [];
+    return {
+        news: versions
+            .filter(version => compareVersions(version, installed) > 0 && compareVersions(version, available) <= 0)
+            .sort((a, b) => compareVersions(b, a))
+            .map(version => ({ version, text: getText(news![version], language) })),
+        newsComplete: versions.some(version => compareVersions(version, installed) <= 0),
+    };
+}
+
+/**
+ * What the version of an adapter in the repository requires: Node.js and the adapters of `dependencies`
+ * (on the same host, e.g. js-controller) and `globalDependencies` (on any host), each with its version range.
+ *
+ * @param entry the repository entry of the adapter
+ */
+function repositoryRequirements(entry: Record<string, any>): Record<string, string> {
+    const requires: Record<string, string> = {};
+    if (typeof entry.node === 'string' && entry.node) {
+        requires.node = entry.node;
+    }
+    for (const dependencies of [entry.dependencies, entry.globalDependencies]) {
+        // A list of names or of {name: range}, or one {name: range} object
+        const list: unknown[] = Array.isArray(dependencies) ? dependencies : dependencies ? [dependencies] : [];
+        for (const dependency of list) {
+            if (typeof dependency === 'string') {
+                requires[dependency] ||= '*';
+            } else if (dependency && typeof dependency === 'object') {
+                for (const [name, range] of Object.entries(dependency)) {
+                    requires[name] = typeof range === 'string' && range ? range : '*';
+                }
+            }
+        }
+    }
+    return requires;
+}
+
 /** Loose view over an object's `common` for cross-type metadata access. */
 type AnyCommon = {
     name?: ioBroker.StringOrTranslated;
@@ -2967,13 +3020,29 @@ export default class McpServer {
                 title: 'List adapter updates',
                 annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
                 description:
-                    'List the installed adapters that have a newer version in the active repository ' +
-                    '(installed and available version). Reads the already-downloaded repository (no network).',
-                inputSchema: {},
+                    'List the installed adapters that have a newer version in the active repository: installed ' +
+                    'and available version, the release notes of the versions in between (newest first) and what ' +
+                    'the available version requires (Node.js, js-controller, other adapters). `newsComplete` is ' +
+                    'false when the repository has no release notes back to the installed version. Reads the ' +
+                    'already-downloaded repository (no network).',
+                inputSchema: {
+                    adapter: z.string().optional().describe('Only this adapter, e.g. "hue"'),
+                    news: z.boolean().optional().describe('Include the release notes (default true)'),
+                    language: z
+                        .enum(LANGUAGES)
+                        .optional()
+                        .describe('Language of titles and release notes (defaults to the adapter language)'),
+                    offset: offsetSchema,
+                },
             },
-            async () => {
+            async ({ adapter, news, language, offset }) => {
                 try {
-                    return ok({ ok: true, data: { updates: await this.listAdapterUpdates() } });
+                    const updates = await this.listAdapterUpdates({ adapter, news, language });
+                    const page = fitItems(updates, offset);
+                    return ok({
+                        ok: true,
+                        data: { updates: page.items, ...pageInfo(page, updates, 'updates.json') },
+                    });
                 } catch (e) {
                     return fail(e);
                 }
@@ -5622,16 +5691,42 @@ export default class McpServer {
         return this.runHostCommand(host, `upgrade ${adapterName}@${version}`, params.timeout);
     }
 
-    /** List the installed adapters that have a newer version in the active repository. */
-    private async listAdapterUpdates(): Promise<Record<string, unknown>[]> {
+    /**
+     * List the installed adapters that have a newer version in the active repository, with the release notes
+     * of the versions in between and the requirements of the available version.
+     *
+     * @param params filter and options
+     * @param params.adapter only this adapter
+     * @param params.news include the release notes (default true)
+     * @param params.language language of titles and release notes
+     */
+    private async listAdapterUpdates(
+        params: { adapter?: string; news?: boolean; language?: ioBroker.Languages } = {},
+    ): Promise<Record<string, unknown>[]> {
+        const lang = params.language || this.language;
+        const only = params.adapter !== undefined ? McpServer.checkAdapterName(params.adapter) : undefined;
         const repo = await this.getRepositoryJson();
         const result: Record<string, unknown>[] = [];
-        for (const adapter of await this.listAdapters()) {
+        for (const adapter of await this.listAdapters(lang)) {
             const name = adapter.name as string;
-            const available = repo[name]?.version as string | undefined;
-            if (available && compareVersions(available, adapter.version as string) > 0) {
-                result.push({ name, installed: adapter.version, available, title: adapter.title });
+            if (only && name !== only) {
+                continue;
             }
+            const entry = repo[name] as Record<string, any> | undefined;
+            const available = entry?.version as string | undefined;
+            const installed = adapter.version as string;
+            if (!entry || !available || compareVersions(available, installed) <= 0) {
+                continue;
+            }
+            const update: Record<string, unknown> = { name, installed, available, title: adapter.title };
+            const requires = repositoryRequirements(entry);
+            if (Object.keys(requires).length) {
+                update.requires = requires;
+            }
+            if (params.news !== false) {
+                Object.assign(update, releaseNotes(entry.news, installed, available, lang));
+            }
+            result.push(update);
         }
         return result;
     }
