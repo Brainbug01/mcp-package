@@ -485,7 +485,8 @@ describe('reading tools', () => {
                 from_ts: new Date('2026-05-22T00:00:00').getTime(),
             });
             assert.equal(threeWeeks.rotatedFiles.logsFrom, new Date('2026-06-11T00:00:00').getTime());
-            assert.match(threeWeeks.rotatedFiles.hint, /begin on 2026-06-1\d.*log\.maxDays/);
+            // the day of the file name, not shifted by the time zone
+            assert.match(threeWeeks.rotatedFiles.hint, /begin on 2026-06-11 .*log\.maxDays/);
 
             const inside = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs });
             assert.equal(inside.rotatedFiles.logsFrom, undefined);

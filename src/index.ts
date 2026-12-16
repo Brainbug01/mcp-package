@@ -4936,11 +4936,11 @@ export default class McpServer {
         } else {
             // Everything of the window that is in the log files was returned. Tell if the files do not reach back to
             // from_ts: the host deletes them after some days, and an empty result must not read as "nothing logged".
-            const logsFrom = await this.oldestLogFileDay(host);
-            if (logsFrom !== undefined && logsFrom > fromTs) {
-                info.logsFrom = logsFrom;
+            const oldest = await this.oldestLogFileDay(host);
+            if (oldest && oldest.ts > fromTs) {
+                info.logsFrom = oldest.ts;
                 info.hint =
-                    `The log files of host "${host}" begin on ${new Date(logsFrom).toISOString().slice(0, 10)}` +
+                    `The log files of host "${host}" begin on ${oldest.day}` +
                     ' (logsFrom): the host keeps them only for some days (log.maxDays of js-controller, 7 by ' +
                     'default), so nothing is known about the time between from_ts and logsFrom.';
             }
@@ -4952,9 +4952,10 @@ export default class McpServer {
      * The day of the oldest log file of a host, from the names of the files (`iobroker.2026-12-09.log.gz`).
      *
      * @param host name of the host
-     * @returns the start of that day in local time, or nothing if the host does not list its files
+     * @returns that day as written in the name and its start in local time, or nothing if the host does not list
+     *          its files
      */
-    private async oldestLogFileDay(host: string): Promise<number | undefined> {
+    private async oldestLogFileDay(host: string): Promise<{ day: string; ts: number } | undefined> {
         let list: unknown;
         try {
             const result: unknown = await this.hostRequest(host, 'getLogFiles', {});
@@ -4962,14 +4963,16 @@ export default class McpServer {
         } catch {
             return undefined;
         }
-        let oldest: number | undefined;
+        let oldest: { day: string; ts: number } | undefined;
         for (const file of Array.isArray(list) ? list : []) {
             const name: unknown = file && typeof file === 'object' && 'fileName' in file ? file.fileName : undefined;
             const match =
                 typeof name === 'string' ? name.match(/\.(\d{4})-(\d{2})-(\d{2})(?:\.\d+)?\.log(?:\.gz)?$/) : null;
             if (match) {
-                const day = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3])).getTime();
-                oldest = oldest === undefined ? day : Math.min(oldest, day);
+                const ts = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3])).getTime();
+                if (!oldest || ts < oldest.ts) {
+                    oldest = { day: `${match[1]}-${match[2]}-${match[3]}`, ts };
+                }
             }
         }
         return oldest;
