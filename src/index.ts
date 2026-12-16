@@ -3495,11 +3495,13 @@ export default class McpServer {
                     'one answer is read in parts: set `offset` to 0, and while the result has `truncated: true`, ' +
                     'call again with `offset` set to the returned `nextOffset`. `size` is the source size in bytes.',
                 inputSchema: {
-                    id: z.string().describe(
-                        'Script id, e.g. "script.js.common.lights" or "common.lights". A full id like ' +
-                            '`script.js.MyScript` addresses the root folder; a bare name without folder ' +
-                            'defaults to the `common` folder.',
-                    ),
+                    id: z
+                        .string()
+                        .describe(
+                            'Script id, e.g. "script.js.common.lights" or "common.lights". A full id like ' +
+                                '`script.js.MyScript` addresses the root folder; a bare name without folder ' +
+                                'defaults to the `common` folder.',
+                        ),
                     offset: z
                         .number()
                         .int()
@@ -3971,9 +3973,9 @@ export default class McpServer {
                         'found in `check`, the new `ts` and, for an existing script, the replaced `source`, `name` ' +
                         'and `enabled` in `previous` (a large source as a download link).',
                     inputSchema: {
-                        id: z.string().describe(
-                            `Script id, e.g. "common.lights" (folder "common") or "lights". ${scriptIdHint}`,
-                        ),
+                        id: z
+                            .string()
+                            .describe(`Script id, e.g. "common.lights" (folder "common") or "lights". ${scriptIdHint}`),
                         source: z.string().describe('The complete source code'),
                         engineType: engineTypeSchema,
                         name: z.string().optional().describe('Display name (default: last part of the id)'),

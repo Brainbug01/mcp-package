@@ -1597,14 +1597,17 @@ describe('scripts', () => {
         assert.equal(script.source, 'log("root");');
 
         const data = await callOk(ctx.mcp, 'set_script', { id: 'script.js.Test', source: 'log("changed");' });
-        assert.deepEqual(data, { id: 'script.js.Test', created: false });
+        assert.equal(data.id, 'script.js.Test');
+        assert.equal(data.created, false);
+        assert.equal(data.previous.source, 'log("root");');
         assert.equal(ctx.objects['script.js.Test'].common.source, 'log("changed");');
         assert.equal(ctx.objects['script.js.common.Test'], undefined);
     });
 
     it('set_script with a bare name creates the script in the common folder', async () => {
         const data = await callOk(ctx.mcp, 'set_script', { id: 'Test', source: 'log(1);' });
-        assert.deepEqual(data, { id: 'script.js.common.Test', created: true });
+        assert.equal(data.id, 'script.js.common.Test');
+        assert.equal(data.created, true);
         assert.equal(ctx.objects['script.js.common.Test'].common.source, 'log(1);');
         assert.equal(ctx.objects['script.js.Test'], undefined);
     });
