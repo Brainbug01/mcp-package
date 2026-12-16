@@ -446,6 +446,7 @@ export default class McpServer {
      *
      * @param params the filters of `get_logs`
      * @param limit how many lines the caller returns
+     * @param tailMatches how many lines of the tail of the current file match already
      * @param searchIsText `search` is a plain text, not a regular expression
      * @returns the entries, or none if the host cannot search, and what the caller should tell about it
      */
