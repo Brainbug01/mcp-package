@@ -4735,15 +4735,13 @@ export default class McpServer {
             const result = await this.searchRotatedLogs(params, limit, logs.length, searchIsText);
             rotated = result.info;
             if (result.entries) {
-                // `searchLogs` reads the current file too: take from it what is not in the tail, and nothing logged
-                // after the tail was read. The file is not strictly in time order (several processes write it), so
-                // compare the entries themselves instead of cutting at the time of the first line of the tail.
+                // `searchLogs` reads the current file too: take from it what is not in the tail. That includes what
+                // was logged after the tail was read, and all of the current file if the host still read the one
+                // before the rotation for `getLogs`. The file is not strictly in time order (several processes write
+                // it), so compare the entries themselves instead of cutting at the time of the first line of the tail.
                 const key = (log: LogEntry): string => `${log.ts}|${log.level}|${log.message}`;
                 const inTail = new Set(tail.map(key));
-                const tailEnd = tail.reduce((max, log) => Math.max(max, log.ts), -Infinity);
-                const older = result.entries.filter(
-                    log => !inTail.has(key(log)) && (!tail.length || log.ts <= tailEnd),
-                );
+                const older = result.entries.filter(log => !inTail.has(key(log)));
                 logs = filter(older)
                     .concat(logs)
                     .sort((a, b) => a.ts - b.ts);

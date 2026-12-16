@@ -277,17 +277,43 @@ describe('reading tools', () => {
                 files: 2,
                 until: Date.now(),
             }));
-            const data = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs, limit: 6 });
-            assert.equal(ctx.logSearch.sent[0].maxRows, 2 * 6 + 4);
+            const data = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs, limit: 9 });
+            assert.equal(ctx.logSearch.sent[0].maxRows, 2 * 9 + 4);
+            // the newest 9: the entries logged after the tail was read are real entries, not duplicates
             assert.deepEqual(
-                data.logs.map(entry => entry.ts),
+                data.logs.map(entry => entry.message.split(') ')[1]),
                 [
-                    new Date('2026-06-11T23:15:00.000').getTime(),
-                    new Date('2026-06-12T02:00:00.000').getTime(),
-                    ...ctx.hostLogs.slice(0, 4).map(line => new Date(line.slice(0, 23).replace(' ', 'T')).getTime()),
+                    'Reconnect failed\nError: timeout\n    at socket.js:1:1',
+                    'Connected',
+                    'Init not possible',
+                    'Bridge answered slowly',
+                    'Server listening on port 8081',
+                    'Polling',
+                    'Later 1',
+                    'Later 2',
+                    'Later 3',
                 ],
             );
             assert.equal(data.rotatedFiles.hint, undefined);
+        });
+
+        it('takes the current file from searchLogs when the host still reads the file before the rotation', async () => {
+            // the tail is the file of the day before, searchLogs reads the new one too
+            ctx.hostLogs.splice(0, 4, '2026-06-11 23:59:59.000  - info: hue.0 (1235) Last line of the old file');
+            useHost('8.0.0', () => ({
+                lines: [
+                    '2026-06-11 23:59:59.000  - info: hue.0 (1235) Last line of the old file',
+                    '2026-06-12 00:00:01.000  - info: hue.0 (1235) First line of the new file',
+                ],
+                truncated: false,
+                files: 2,
+                until: Date.now(),
+            }));
+            const data = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs });
+            assert.deepEqual(
+                data.logs.map(entry => entry.message),
+                ['hue.0 (1235) Last line of the old file', 'hue.0 (1235) First line of the new file'],
+            );
         });
 
         it('keeps an entry of the same millisecond as the start of the tail, but not twice', async () => {
