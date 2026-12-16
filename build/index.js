@@ -251,6 +251,7 @@ const DIAGNOSIS_SCOPES = [
     'backup',
     'notifications',
     'logs',
+    'security',
     'orphans',
 ];
 /** Roles of the states that are true when a device cannot be reached */
@@ -259,6 +260,18 @@ const UNREACH_ROLES = ['indicator.maintenance.unreach', 'indicator.unreach'];
 const REACHABLE_ROLES = ['indicator.reachable'];
 /** Roles of the states that tell that the battery of a device is low */
 const LOWBAT_ROLES = ['indicator.maintenance.lowbat', 'indicator.lowbat'];
+/** `explain_state` looks this many minutes before and after the time */
+const EXPLAIN_MINUTES = 30;
+/** `explain_state` returns at most this many values of the history, the ones closest to the time */
+const EXPLAIN_MAX_CHANGES = 100;
+/** `explain_state` returns at most this many log lines, the ones closest to the time */
+const EXPLAIN_MAX_LOGS = 40;
+/** `explain_state` returns at most this many places where the ID is used */
+const EXPLAIN_MAX_USAGES = 30;
+/** A command (ack=false) to a device that is not confirmed (ack=true) within this time is reported */
+const EXPLAIN_CONFIRM_SECONDS = 30;
+/** The instances of the adapters that keep the history of states */
+const HISTORY_INSTANCE = /^(history|sql|influxdb)\.\d+$/;
 /** An ioBroker backup older than this is reported */
 const BACKUP_MAX_AGE_DAYS = 7;
 /** Errors in the log of this many last hours are reported */
@@ -267,6 +280,12 @@ const LOG_ERROR_HOURS = 24;
 const MEMORY_WARNING_PERCENT = 90;
 /** Free disk space below this share is reported, if the host has no `diskWarning` */
 const DEFAULT_DISK_WARNING_PERCENT = 5;
+/** A certificate that expires within this many days is reported */
+const CERTIFICATE_WARNING_DAYS = 14;
+/** The password js-controller gives the user `admin` at the installation */
+const DEFAULT_ADMIN_PASSWORD = 'iobroker';
+/** How many names a finding of the security check lists at most */
+const SECURITY_LIST_COUNT = 10;
 /**
  * A session without an open request is closed after this time without requests (ms). Many clients never end
  * their sessions with DELETE; each session holds its own SDK server with all tools (about 0.5 MB), so without
@@ -1893,7 +1912,7 @@ class McpServer {
                 '`search` in the message. When a filter is set, a larger window of the log is scanned so the ' +
                 'matching lines are not hidden behind debug spam. If the current log file does not reach back ' +
                 'to `from_ts`, the rotated log files of the previous days are searched too (js-controller ' +
-                '8.0.0 or newer); `rotatedFiles` tells whether that happened and what may be missing. ' +
+                '8.0.0 or newer); `rotatedFiles` tells whether that happened, what may be missing and where the log files begin. ' +
                 '`logFile` tells the time of the newest line in the file and its size: if they do not change ' +
                 'between calls, the host does not see new log lines.',
             inputSchema: {
@@ -2079,6 +2098,41 @@ class McpServer {
                     ok: true,
                     data: { ...result, values: page.items, ...pageInfo(page, result.values, 'history.json') },
                 });
+            }
+            catch (e) {
+                return fail(e);
+            }
+        });
+        server.registerTool('explain_state', {
+            title: 'Explain a state change',
+            annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+            description: 'Explain why a state changed or did not change around a time. Returns the current value with ' +
+                'who wrote it (`from`, `user` and the script in `c`, resolved to an instance, user or ' +
+                'script); the values in the history around the time with `ack` and `from`, if a history ' +
+                'adapter (history, sql, influxdb) logs the state; commands (ack=false) the device did not ' +
+                `confirm within ${EXPLAIN_CONFIRM_SECONDS} s; whether the instance of the device is enabled, ` +
+                'runs and is connected; the scripts and scenes that use the ID, its alias target or its ' +
+                'aliases; and the log lines of that time that mention them, with the warnings and errors of ' +
+                'the instances involved. `findings` sums it up. The log reaches back as far as the log file ' +
+                'the host writes now.',
+            inputSchema: {
+                id: zod_1.z.string().min(1).describe('State ID, e.g. "hue.0.light.on" or an alias'),
+                time: zod_1.z
+                    .string()
+                    .optional()
+                    .describe('The moment to explain, ISO 8601, e.g. "2026-12-16T03:00" (without a time zone the one ' +
+                    'of the host). Default: the last change of the value (`lc`)'),
+                minutes: zod_1.z
+                    .number()
+                    .int()
+                    .min(1)
+                    .max(1440)
+                    .optional()
+                    .describe(`Minutes before and after \`time\` to look at (default ${EXPLAIN_MINUTES})`),
+            },
+        }, async (args) => {
+            try {
+                return ok({ ok: true, data: await this.explainState(args) });
             }
             catch (e) {
                 return fail(e);
@@ -2843,6 +2897,10 @@ class McpServer {
                 `old backups (backitup, older than ${BACKUP_MAX_AGE_DAYS} days), system notifications and ` +
                 `the errors in the log of the last ${LOG_ERROR_HOURS} hours. Each finding has severity ` +
                 '(error, warning, info), scope, the ID it is about and a message; sorted by severity. ' +
+                '"security" (administrators only) reports web servers reachable from the network without ' +
+                'login or HTTPS, expired certificates, database servers open to the network, the default ' +
+                'password of the user admin, the members of the group administrator, registered OAuth ' +
+                'clients and open MCP sessions; it returns no passwords or keys. ' +
                 '`scope` limits the checks; "orphans" (states without object, reads every state) is only ' +
                 'checked when named.',
             inputSchema: {
@@ -2898,7 +2956,11 @@ class McpServer {
                 'one answer is read in parts: set `offset` to 0, and while the result has `truncated: true`, ' +
                 'call again with `offset` set to the returned `nextOffset`. `size` is the source size in bytes.',
             inputSchema: {
-                id: zod_1.z.string().describe('Script id, e.g. "script.js.common.lights" or "common.lights"'),
+                id: zod_1.z
+                    .string()
+                    .describe('Script id, e.g. "script.js.common.lights" or "common.lights". A full id like ' +
+                    '`script.js.MyScript` addresses the root folder; a bare name without folder ' +
+                    'defaults to the `common` folder.'),
                 offset: zod_1.z
                     .number()
                     .int()
@@ -3277,6 +3339,8 @@ class McpServer {
                 .enum(['Javascript/js', 'TypeScript/ts'])
                 .optional()
                 .describe('Script language (default "Javascript/js")');
+            const scriptIdHint = 'A full id like `script.js.MyScript` addresses the root folder; a bare name without folder ' +
+                'defaults to the `common` folder.';
             server.registerTool('set_script', {
                 title: 'Create or change a script',
                 annotations: {
@@ -3293,7 +3357,9 @@ class McpServer {
                     'found in `check`, the new `ts` and, for an existing script, the replaced `source`, `name` ' +
                     'and `enabled` in `previous` (a large source as a download link).',
                 inputSchema: {
-                    id: zod_1.z.string().describe('Script id, e.g. "common.lights" (folder "common") or "lights"'),
+                    id: zod_1.z
+                        .string()
+                        .describe(`Script id, e.g. "common.lights" (folder "common") or "lights". ${scriptIdHint}`),
                     source: zod_1.z.string().describe('The complete source code'),
                     engineType: engineTypeSchema,
                     name: zod_1.z.string().optional().describe('Display name (default: last part of the id)'),
@@ -3340,7 +3406,7 @@ class McpServer {
                 },
                 description: 'Start (enabled=true) or stop (enabled=false) a script of the javascript adapter',
                 inputSchema: {
-                    id: zod_1.z.string().describe('Script id, e.g. "script.js.common.lights"'),
+                    id: zod_1.z.string().describe(`Script id, e.g. "script.js.common.lights". ${scriptIdHint}`),
                     enabled: zod_1.z.boolean(),
                 },
             }, async ({ id, enabled }) => {
@@ -3360,7 +3426,9 @@ class McpServer {
                     openWorldHint: false,
                 },
                 description: 'Delete a script of the javascript adapter',
-                inputSchema: { id: zod_1.z.string().describe('Script id, e.g. "script.js.common.lights"') },
+                inputSchema: {
+                    id: zod_1.z.string().describe(`Script id, e.g. "script.js.common.lights". ${scriptIdHint}`),
+                },
             }, async ({ id }) => {
                 try {
                     await confirm(`Delete the script "${id}"?`);
@@ -3852,7 +3920,9 @@ class McpServer {
      *
      * @returns the matching lines plus the time of the newest line in the read window and the file size, so a
      *          log file that is no longer written (e.g. the host still reads the one before a rotation) shows, and
-     *          `rotated`: whether the rotated files were searched and what is missing
+     *          `rotated`: whether the rotated files were searched and what is missing. `oldestTs`: from this time on
+     *          the lines read are complete - the first line of the tail, or with the rotated files from_ts, the day of
+     *          the oldest log file or the oldest entry `searchLogs` returned when it had to leave out older ones.
      */
     async getLogs(params) {
         const limit = Math.max(1, params.limit || 200);
@@ -3927,12 +3997,23 @@ class McpServer {
         // The tail does not reach back to from_ts, or it ends before from_ts: the host may still read the file before
         // the rotation (the case `logFile.hint` reports), and the window is in the current file
         const fromTs = params.from_ts;
+        // the first line of the tail, or where the search of the rotated files was complete
+        let oldestTs = tail.length ? tail[0].ts : undefined;
         let rotated;
         if (fromTs !== undefined &&
             logs.length < limit &&
             (newestTs === undefined || tail[0].ts > fromTs || newestTs < fromTs)) {
             const result = await this.searchRotatedLogs(params, fromTs, limit, logs.length, searchIsText);
             rotated = result.info;
+            // Both the tail and the search reach up to now. The tail adds to the search only if it is not older than
+            // where the search is complete: a tail of the file before the rotation leaves a gap
+            const completeFrom = result.completeFrom;
+            if (result.entries && completeFrom !== undefined) {
+                oldestTs =
+                    oldestTs !== undefined && newestTs !== undefined && newestTs >= completeFrom
+                        ? Math.min(oldestTs, completeFrom)
+                        : completeFrom;
+            }
             if (result.entries) {
                 // `searchLogs` reads the current file too: take from it what is not in the tail. That includes what
                 // was logged after the tail was read, and all of the current file if the host still read the one
@@ -3982,6 +4063,7 @@ class McpServer {
                 host: this.adapter.host,
             })),
             newestTs,
+            oldestTs,
             fileSize,
             ...(rotated ? { rotated } : {}),
         };
@@ -4089,13 +4171,16 @@ class McpServer {
             files: typeof result.files === 'number' ? result.files : undefined,
             truncated: !!result.truncated,
         };
+        let completeFrom;
         if (info.truncated) {
             info.oldestTs = entries.length ? entries[0].ts : null;
+            completeFrom = entries.length ? entries[0].ts : undefined;
         }
         else {
             // Everything of the window that is in the log files was returned. Tell if the files do not reach back to
             // from_ts: the host deletes them after some days, and an empty result must not read as "nothing logged".
             const oldest = await this.oldestLogFileDay(host);
+            completeFrom = oldest && oldest.ts > fromTs ? oldest.ts : fromTs;
             if (oldest && oldest.ts > fromTs) {
                 info.logsFrom = oldest.ts;
                 info.hint =
@@ -4104,7 +4189,7 @@ class McpServer {
                         'default), so nothing is known about the time between from_ts and logsFrom.';
             }
         }
-        return { entries, info, maxRows, exact };
+        return { entries, info, completeFrom, maxRows, exact };
     }
     /**
      * The day of the oldest log file of a host, from the names of the files (`iobroker.2026-12-09.log.gz`).
@@ -4423,6 +4508,392 @@ class McpServer {
         options.user = this.user;
         const res = await this.adapter.getHistoryAsync(params.id, options);
         return { id: params.id, values: res?.result || [] };
+    }
+    /** A time as ISO 8601 in the time zone of the host, e.g. "2026-12-16T03:00:12+01:00". */
+    static localTime(ts) {
+        const date = new Date(ts);
+        const pad = (value) => String(Math.trunc(Math.abs(value))).padStart(2, '0');
+        const offset = -date.getTimezoneOffset();
+        return (`${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T` +
+            `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}` +
+            `${offset < 0 ? '-' : '+'}${pad(offset / 60)}:${pad(offset % 60)}`);
+    }
+    /**
+     * The instance whose device or service a state belongs to, e.g. "hue.0" for "hue.0.light.on". None for
+     * aliases, user data, the states of scripts and system states: nobody confirms a command to them.
+     */
+    static ownerInstance(id) {
+        const match = id.match(/^([^.]+)\.(\d+)\./);
+        return match && !['alias', '0_userdata', 'javascript', 'system'].includes(match[1])
+            ? `${match[1]}.${match[2]}`
+            : undefined;
+    }
+    /**
+     * Who wrote a state, from its `from`, `user` and `c`: an instance, the MCP, the command line, a script (the
+     * javascript adapter puts the ID of the script into `c`) or a user interface.
+     *
+     * @param scriptNames the names of the scripts by their ID
+     */
+    static describeWriter(scriptNames, from, user, c) {
+        if (typeof from !== 'string' || !from) {
+            return undefined;
+        }
+        const byUser = typeof user === 'string' && user ? `, user ${user.replace(/^system\.user\./, '')}` : '';
+        let match = from.match(/^system\.adapter\.([^.]+\.\d+)\.mcp$/);
+        if (match) {
+            return `MCP in ${match[1]}${byUser}`;
+        }
+        match = from.match(/^system\.adapter\.([^.]+)\.(\d+)$/);
+        if (match) {
+            const instance = `${match[1]}.${match[2]}`;
+            if (match[1] === 'javascript') {
+                if (typeof c === 'string' && c.startsWith('script.js.')) {
+                    const name = scriptNames.get(c);
+                    return `script ${name ? `"${name}" ` : ''}(${c}) in ${instance}`;
+                }
+                return `a script in ${instance}`;
+            }
+            if (match[1] === 'admin') {
+                return `${instance}, by hand in admin${byUser}`;
+            }
+            if (match[1] === 'web') {
+                return `${instance}, e.g. a vis view${byUser}`;
+            }
+            if (match[1] === 'scene') {
+                return `${instance}, a scene`;
+            }
+            return `${instance}${byUser}`;
+        }
+        match = from.match(/^system\.host\.([^.]+)\.cli$/);
+        if (match) {
+            return `the command line on ${match[1]}${byUser}`;
+        }
+        match = from.match(/^system\.host\.([^.]+)$/);
+        if (match) {
+            return `js-controller on ${match[1]}`;
+        }
+        return `${from}${byUser}`;
+    }
+    /**
+     * Why a state changed or did not change around a time: who wrote it, its history, commands that were not
+     * confirmed, the instance of the device, the scripts, scenes and aliases that use it and the log of that time.
+     */
+    async explainState(params) {
+        const id = params.id.trim();
+        const obj = await this.adapter.getForeignObjectAsync(id, { user: this.user });
+        if (!obj) {
+            throw new Error(`Object "${id}" not found`);
+        }
+        if (obj.type !== 'state') {
+            throw new Error(`"${id}" is a ${obj.type} object, not a state`);
+        }
+        const common = (obj.common || {});
+        const state = await this.adapter.getForeignStateAsync(id, { user: this.user });
+        let time = state?.lc || state?.ts || Date.now();
+        if (params.time) {
+            time = new Date(params.time).getTime();
+            if (isNaN(time)) {
+                throw new Error(`Invalid time "${params.time}": expected ISO 8601, e.g. "2026-12-16T03:00"`);
+            }
+        }
+        const minutes = params.minutes ?? EXPLAIN_MINUTES;
+        const start = time - minutes * 60_000;
+        const end = time + minutes * 60_000;
+        // An alias writes to its target; the target is written through its aliases too
+        const aliasId = common.alias?.id;
+        const target = typeof aliasId === 'string'
+            ? aliasId
+            : aliasId && typeof aliasId === 'object'
+                ? (aliasId.write ??
+                    aliasId.read)
+                : undefined;
+        // One pass over all objects: the scripts with their names, the aliases of the ID, the scenes
+        const list = await this.adapter.getObjectListAsync({ startkey: '', endkey: '香' }, { sorted: true, user: this.user });
+        const objects = list.rows.map(row => row.value).filter((one) => !!one?._id);
+        const scriptNames = new Map();
+        for (const one of objects) {
+            if (one.type === 'script') {
+                scriptNames.set(one._id, this.getName(one.common?.name) || one._id);
+            }
+        }
+        const ids = [id, ...(target ? [target] : [])];
+        const aliasScope = new Set(['aliases']);
+        const idSearches = ids.map(searched => (0, usages_1.idSearch)(searched, false));
+        const aliases = objects
+            .filter(one => one._id.startsWith('alias.') &&
+            one._id !== id &&
+            idSearches.some(search => (0, usages_1.objectUsages)(one, search, aliasScope).length))
+            .map(one => one._id);
+        const searches = [...ids, ...aliases].map(searched => ({ searched, search: (0, usages_1.idSearch)(searched, false) }));
+        const sceneScope = new Set(['scenes']);
+        const usedBy = [];
+        for (const one of objects) {
+            for (const { searched, search } of searches) {
+                const via = searched === id ? {} : { via: searched };
+                if (one.type === 'script') {
+                    const scriptCommon = one.common;
+                    for (const usage of (0, usages_1.scriptUsages)(one._id, typeof scriptCommon.source === 'string' ? scriptCommon.source : '', scriptCommon.engineType || 'Javascript/js', search)) {
+                        usedBy.push({
+                            scope: 'scripts',
+                            id: one._id,
+                            name: scriptNames.get(one._id),
+                            enabled: !!scriptCommon.enabled,
+                            instance: (scriptCommon.engine || '').replace(/^system\.adapter\./, ''),
+                            place: usage.place,
+                            ...(usage.text ? { text: usage.text } : {}),
+                            ...via,
+                        });
+                    }
+                }
+                else if ((0, usages_1.isScene)(one)) {
+                    for (const usage of (0, usages_1.objectUsages)(one, search, sceneScope)) {
+                        usedBy.push({
+                            scope: 'scenes',
+                            id: one._id,
+                            name: this.getName(one.common?.name) || one._id,
+                            enabled: one.common.enabled !== false,
+                            place: usage.place,
+                            ...via,
+                        });
+                    }
+                }
+            }
+        }
+        const describe = (from, user, c) => McpServer.describeWriter(scriptNames, from, user, c);
+        // The changes in the history, if a history adapter logs the state
+        const historyInstance = Object.entries(common.custom || {}).find(([instance, settings]) => HISTORY_INSTANCE.test(instance) && settings?.enabled)?.[0];
+        let changes = [];
+        let historyError;
+        if (historyInstance) {
+            try {
+                const options = {
+                    instance: historyInstance,
+                    start,
+                    end,
+                    aggregate: 'none',
+                    count: EXPLAIN_MAX_CHANGES * 5,
+                    ack: true,
+                    from: true,
+                    returnNewestEntries: true,
+                    // not a typed field, but the controller honors it for the ACL checks
+                    user: this.user,
+                };
+                const res = await this.adapter.getHistoryAsync(id, options);
+                // history keeps `ack` and `from` only if set up so, and `ack` as 1 or 0
+                changes = (res?.result || [])
+                    .filter(entry => typeof entry?.ts === 'number' && entry.ts >= start && entry.ts <= end)
+                    .map(entry => ({
+                    ...entry,
+                    ack: entry.ack === undefined || entry.ack === null ? undefined : !!entry.ack,
+                }))
+                    .sort((a, b) => a.ts - b.ts);
+                if (changes.length > EXPLAIN_MAX_CHANGES) {
+                    // the ones closest to the time
+                    changes = changes
+                        .slice()
+                        .sort((a, b) => Math.abs(a.ts - time) - Math.abs(b.ts - time))
+                        .slice(0, EXPLAIN_MAX_CHANGES)
+                        .sort((a, b) => a.ts - b.ts);
+                }
+            }
+            catch (e) {
+                historyError = e instanceof Error ? e.message : String(e);
+            }
+        }
+        // The instance of the device, of the target for an alias
+        const owner = McpServer.ownerInstance(target || id);
+        let device;
+        if (owner) {
+            const instanceObj = objects.find(one => one._id === `system.adapter.${owner}`);
+            if (!instanceObj) {
+                device = { instance: owner, exists: false };
+            }
+            else {
+                const states = await this.readStates([`system.adapter.${owner}.alive`, `${owner}.info.connection`]);
+                const connection = states[`${owner}.info.connection`];
+                device = {
+                    instance: owner,
+                    enabled: !!instanceObj.common?.enabled,
+                    alive: !!states[`system.adapter.${owner}.alive`]?.val,
+                    ...(connection ? { connected: !!connection.val } : {}),
+                };
+            }
+        }
+        // Commands (ack=false) to a device that it did not confirm (ack=true). The states tell it for the last
+        // command. In the history only a different value reported right after a command tells it: a history that
+        // logs changes only leaves out a confirmation with the same value.
+        const unconfirmed = [];
+        if (owner) {
+            changes.forEach((change, index) => {
+                const next = changes[index + 1];
+                if (change.ack === false &&
+                    next?.ack === true &&
+                    next.ts - change.ts <= EXPLAIN_CONFIRM_SECONDS * 1000 &&
+                    JSON.stringify(next.val) !== JSON.stringify(change.val)) {
+                    unconfirmed.push({
+                        ts: change.ts,
+                        time: McpServer.localTime(change.ts),
+                        value: change.val,
+                        by: describe(change.from),
+                        reported: next.val,
+                    });
+                }
+            });
+            if (state?.ack === false && Date.now() - state.ts > EXPLAIN_CONFIRM_SECONDS * 1000) {
+                unconfirmed.push({
+                    ts: state.ts,
+                    time: McpServer.localTime(state.ts),
+                    value: state.val,
+                    by: describe(state.from, state.user, state.c),
+                    current: true,
+                });
+            }
+        }
+        // The log of that time: lines that mention the ID, its target or aliases or a script that uses it, and the
+        // warnings and errors of the instance of the device and of the instances that wrote the state
+        const mentions = [
+            ...ids,
+            ...aliases,
+            ...new Set(usedBy.filter(w => w.scope === 'scripts').map(w => w.id)),
+        ];
+        const writerInstances = new Set([state?.from, ...changes.map(change => change.from)]
+            .map(from => typeof from === 'string' ? from.match(/^system\.adapter\.([^.]+\.\d+)$/)?.[1] : undefined)
+            .filter((instance) => !!instance && !instance.startsWith('javascript.')));
+        if (owner) {
+            writerInstances.add(owner);
+        }
+        let logs = [];
+        let logsFrom;
+        let logError;
+        try {
+            const read = await this.getLogs({ from_ts: start, limit: 5000 });
+            logsFrom = read.oldestTs;
+            logs = read.logs.filter(log => {
+                const ts = log.ts;
+                const message = log.message || '';
+                return (ts <= end &&
+                    (mentions.some(one => message.includes(one)) ||
+                        (writerInstances.has(log.source) && (log.level === 'warn' || log.level === 'error'))));
+            });
+            if (logs.length > EXPLAIN_MAX_LOGS) {
+                logs = logs
+                    .slice()
+                    .sort((a, b) => Math.abs(a.ts - time) - Math.abs(b.ts - time))
+                    .slice(0, EXPLAIN_MAX_LOGS)
+                    .sort((a, b) => a.ts - b.ts);
+            }
+            logs = logs.map(log => {
+                const entry = { ...log, time: McpServer.localTime(log.ts) };
+                delete entry.host;
+                return entry;
+            });
+        }
+        catch (e) {
+            logError = e instanceof Error ? e.message : String(e);
+        }
+        // In short
+        const findings = [];
+        const value = (val) => JSON.stringify(val);
+        if (state) {
+            const by = describe(state.from, state.user, state.c);
+            findings.push(`The value is ${value(state.val)} (ack=${state.ack}) since ${McpServer.localTime(state.lc || state.ts)}` +
+                `, last written at ${McpServer.localTime(state.ts)}${by ? ` by ${by}` : ''}`);
+        }
+        else {
+            findings.push('The state has no value');
+        }
+        if (target) {
+            findings.push(`${id} is an alias of ${target}`);
+        }
+        if (!historyInstance) {
+            findings.push('No history adapter (history, sql, influxdb) logs this state, so only the last write is known');
+        }
+        else if (historyError) {
+            findings.push(`The history of ${historyInstance} cannot be read: ${historyError}`);
+        }
+        else if (!changes.length) {
+            findings.push(`${historyInstance} has no value of this state between ${McpServer.localTime(start)} and ` +
+                `${McpServer.localTime(end)}: it was not written then, or not logged`);
+        }
+        else {
+            const closest = changes.reduce((best, change) => Math.abs(change.ts - time) < Math.abs(best.ts - time) ? change : best);
+            const by = describe(closest.from);
+            findings.push(`${changes.length} value(s) in the history of ${historyInstance}; the one closest to ` +
+                `${McpServer.localTime(time)}: ${value(closest.val)} (ack=${closest.ack}) at ` +
+                `${McpServer.localTime(closest.ts)}${by ? ` by ${by}` : ''}`);
+        }
+        if (device) {
+            if (device.exists === false) {
+                findings.push(`The instance ${owner} does not exist`);
+            }
+            else if (!device.enabled) {
+                findings.push(`The instance ${owner} is disabled: commands to the device are not sent`);
+            }
+            else if (!device.alive) {
+                findings.push(`The instance ${owner} does not run: commands to the device are not sent`);
+            }
+            else if (device.connected === false) {
+                findings.push(`The instance ${owner} is not connected to its device or service`);
+            }
+        }
+        for (const entry of unconfirmed) {
+            findings.push(`The command ${value(entry.value)} at ${entry.time}${entry.by ? ` by ${entry.by}` : ''} ${entry.current
+                ? `is still not confirmed (ack=true) by ${owner}`
+                : `was answered by ${owner} with ${value(entry.reported)} instead`}`);
+        }
+        const scripts = [...new Set(usedBy.filter(w => w.scope === 'scripts').map(w => w.id))];
+        const scenes = [...new Set(usedBy.filter(w => w.scope === 'scenes').map(w => w.id))];
+        if (scripts.length || scenes.length) {
+            const disabled = scripts.filter(one => usedBy.some(w => w.id === one && !w.enabled));
+            findings.push(`${scripts.length} script(s) and ${scenes.length} scene(s) use the ID${aliases.length ? ` or its aliases ${aliases.join(', ')}` : ''}${disabled.length ? `; disabled: ${disabled.join(', ')}` : ''}`);
+        }
+        else if (aliases.length) {
+            findings.push(`Aliases of the ID: ${aliases.join(', ')}; no script or scene uses them`);
+        }
+        if (logError) {
+            findings.push(`The log cannot be read: ${logError}`);
+        }
+        else if (logsFrom !== undefined && logsFrom > start) {
+            findings.push(`The log that was read reaches back to ${McpServer.localTime(logsFrom)} only`);
+        }
+        return {
+            id,
+            name: this.getName(common.name),
+            type: common.type,
+            role: common.role,
+            ...(common.unit ? { unit: common.unit } : {}),
+            ...(target ? { aliasOf: target } : {}),
+            ...(aliases.length ? { aliases } : {}),
+            time: McpServer.localTime(time),
+            window: { from: McpServer.localTime(start), to: McpServer.localTime(end) },
+            findings,
+            state: state
+                ? {
+                    value: state.val,
+                    ack: state.ack,
+                    ts: state.ts,
+                    lc: state.lc,
+                    from: state.from,
+                    ...(state.user ? { user: state.user } : {}),
+                    ...(state.c ? { c: state.c } : {}),
+                    ...(state.q ? { q: state.q } : {}),
+                    by: describe(state.from, state.user, state.c),
+                }
+                : null,
+            ...(device ? { device } : {}),
+            history: historyInstance || null,
+            changes: changes.map(change => ({
+                ts: change.ts,
+                time: McpServer.localTime(change.ts),
+                value: change.val,
+                ack: change.ack,
+                ...(change.from ? { from: change.from, by: describe(change.from) } : {}),
+            })),
+            ...(unconfirmed.length ? { unconfirmed } : {}),
+            usedBy: usedBy.slice(0, EXPLAIN_MAX_USAGES),
+            ...(usedBy.length > EXPLAIN_MAX_USAGES ? { usedByTotal: usedBy.length } : {}),
+            logs,
+        };
     }
     async listInstances() {
         const objs = await this.adapter.getForeignObjectsAsync('system.adapter.*', 'instance', {
@@ -5529,7 +6000,11 @@ class McpServer {
      * @param scopes the checks to run; none: all but "orphans"
      */
     async diagnose(scopes) {
-        const wanted = scopes.length ? [...new Set(scopes)] : DIAGNOSIS_SCOPES.filter(scope => scope !== 'orphans');
+        let wanted = scopes.length ? [...new Set(scopes)] : DIAGNOSIS_SCOPES.filter(scope => scope !== 'orphans');
+        if (!scopes.length && !(await this.isAdministrator())) {
+            // Only for administrators: named, the check fails with the reason, otherwise it is left out
+            wanted = wanted.filter(scope => scope !== 'security');
+        }
         const objects = new Map();
         if (wanted.some(scope => !['notifications', 'logs', 'orphans'].includes(scope))) {
             const list = await this.adapter.getObjectListAsync({ startkey: '', endkey: '\u9999' }, { sorted: true, user: this.user });
@@ -5550,6 +6025,7 @@ class McpServer {
             backup: () => this.diagnoseBackup(objects),
             notifications: () => this.diagnoseNotifications(),
             logs: () => this.diagnoseLogs(),
+            security: () => this.diagnoseSecurity(objects),
             orphans: () => this.diagnoseOrphans(),
         };
         const findings = [];
@@ -5875,6 +6351,346 @@ class McpServer {
             details: last.length > 300 ? `${last.slice(0, 300)}...` : last,
         }));
     }
+    /** Whether the user of the request is an administrator: `admin` or a member of the group administrator. */
+    async isAdministrator() {
+        if (this.user === 'system.user.admin') {
+            return true;
+        }
+        const permissions = await this.adapter.calculatePermissionsAsync(this.user, []);
+        return !!permissions.groups?.includes('system.group.administrator');
+    }
+    /** Whether only the host itself can reach this address. */
+    static isLoopback(address) {
+        return /^(127\.|::ffff:127\.)/.test(address) || address === '::1' || address === 'localhost';
+    }
+    /** Whether a bind address means all interfaces. */
+    static isAnyAddress(address) {
+        return !address || address === '0.0.0.0' || address === '::';
+    }
+    /** The first {@link SECURITY_LIST_COUNT} names and how many more there are. */
+    static nameList(names) {
+        const more = names.length - SECURITY_LIST_COUNT;
+        return names.slice(0, SECURITY_LIST_COUNT).join(', ') + (more > 0 ? ` and ${more} more` : '');
+    }
+    /**
+     * The security of the installation: web servers, certificates, databases, users, OAuth clients and MCP sessions.
+     * It reads the settings of the hosts and checks the password of `admin`, so it is only for administrators. No
+     * password, key or token is returned.
+     */
+    async diagnoseSecurity(objects) {
+        if (!(await this.isAdministrator())) {
+            throw new Error(`permissionError: the security check is only for administrators, "${this.user}" is not in the ` +
+                'group administrator');
+        }
+        return [
+            ...McpServer.securityWebServers(objects),
+            ...McpServer.securityCertificates(objects),
+            ...(await this.securityDatabases(objects)),
+            ...(await this.securityUsers(objects)),
+            ...(await this.securitySessions(objects)),
+        ];
+    }
+    /**
+     * Enabled instances with a web server of their own (`bind` and `port` in their settings, and `auth` or `secure`)
+     * that can be reached from the network without login, or with login but without HTTPS. An instance that runs in
+     * a web instance (`webInstance`) is checked with that one. An address made public (`publicUrl`, for OAuth) at
+     * the instance or at an extension that runs in it makes the finding more severe.
+     */
+    static securityWebServers(objects) {
+        const instances = [...objects.values()].filter(obj => obj.type === 'instance' && obj.common?.enabled);
+        const administrators = objects.get('system.group.administrator')?.common?.members || [];
+        const findings = [];
+        for (const obj of instances) {
+            const native = (obj.native || {});
+            if (typeof native.bind !== 'string' ||
+                native.port === undefined ||
+                native.port === '' ||
+                !('auth' in native || 'secure' in native) ||
+                native.webInstance ||
+                McpServer.isLoopback(native.bind)) {
+                continue;
+            }
+            const id = obj._id.replace(/^system\.adapter\./, '');
+            const where = `${McpServer.isAnyAddress(native.bind) ? 'on all interfaces' : `on ${native.bind}`} (port ${native.port})`;
+            const publicUrl = native.publicUrl ||
+                instances
+                    .map(other => other.native)
+                    .find(other => other?.publicUrl && (other.webInstance === id || other.webInstance === '*'))
+                    ?.publicUrl;
+            const publicly = publicUrl ? `, and its public address is ${publicUrl}` : '';
+            if (!native.auth) {
+                const user = typeof native.defaultUser === 'string' && native.defaultUser
+                    ? McpServer.toUserId(native.defaultUser)
+                    : undefined;
+                const asAdministrator = user === 'system.user.admin' || (!!user && administrators.includes(user));
+                const runsAs = user
+                    ? `: every request runs as ${user.replace(/^system\.user\./, '')}${asAdministrator ? ', an administrator' : ''}`
+                    : '';
+                findings.push({
+                    severity: publicUrl ? 'error' : 'warning',
+                    scope: 'security',
+                    id,
+                    message: `${id} listens ${where} without authentication${runsAs}${publicly}`,
+                });
+            }
+            else if (!native.secure) {
+                findings.push({
+                    severity: publicUrl ? 'warning' : 'info',
+                    scope: 'security',
+                    id,
+                    message: `${id} listens ${where} with authentication but without HTTPS: passwords and tokens are sent unencrypted${publicly}`,
+                });
+            }
+        }
+        return findings;
+    }
+    /**
+     * Certificates of the enabled instances with HTTPS that expired or expire soon: the one named in `certPublic`,
+     * or with `leCollection` the collections of Let's Encrypt (acme adapter), both in `system.certificates`.
+     * A certificate given as a path to a file is not checked.
+     */
+    static securityCertificates(objects) {
+        const stored = (objects.get('system.certificates')?.native || {});
+        const named = new Map();
+        const collections = new Map();
+        const add = (map, name, id) => {
+            map.set(name, [...(map.get(name) || []), id]);
+        };
+        for (const obj of objects.values()) {
+            const native = (obj.native || {});
+            if (obj.type !== 'instance' || !obj.common?.enabled || !native.secure || native.webInstance) {
+                continue;
+            }
+            const id = obj._id.replace(/^system\.adapter\./, '');
+            const used = native.leCollection
+                ? (typeof native.leCollection === 'string'
+                    ? [native.leCollection]
+                    : Object.keys(stored.collections || {})).filter(name => stored.collections?.[name])
+                : [];
+            for (const name of used) {
+                add(collections, name, id);
+            }
+            // without a collection the instance uses its own certificate
+            if (!used.length && typeof native.certPublic === 'string' && native.certPublic) {
+                add(named, native.certPublic, id);
+            }
+        }
+        const findings = [];
+        const check = (what, users, pem, expires) => {
+            let validTo = NaN;
+            if (typeof pem === 'string' && pem.includes('-----BEGIN CERTIFICATE-----')) {
+                try {
+                    validTo = Date.parse(new node_crypto_1.X509Certificate(pem).validTo);
+                }
+                catch {
+                    // not readable: the time stored with a collection is taken, if any
+                }
+            }
+            if (isNaN(validTo) && typeof expires === 'number') {
+                validTo = expires;
+            }
+            if (isNaN(validTo)) {
+                return;
+            }
+            const date = new Date(validTo).toISOString().slice(0, 10);
+            const days = Math.floor((validTo - Date.now()) / 86_400_000);
+            if (validTo <= Date.now()) {
+                findings.push({
+                    severity: 'error',
+                    scope: 'security',
+                    id: 'system.certificates',
+                    message: `${what} of ${users.join(', ')} expired on ${date}`,
+                });
+            }
+            else if (days < CERTIFICATE_WARNING_DAYS) {
+                findings.push({
+                    severity: 'warning',
+                    scope: 'security',
+                    id: 'system.certificates',
+                    message: `${what} of ${users.join(', ')} expires on ${date}, in ${days} day(s)`,
+                });
+            }
+        };
+        for (const [name, users] of named) {
+            check(`The certificate "${name}"`, users, stored.certificates?.[name]);
+        }
+        for (const [name, users] of collections) {
+            const collection = stored.collections?.[name];
+            check(`The Let's Encrypt certificate "${name}"`, users, collection?.cert, collection?.tsExpires);
+        }
+        return findings;
+    }
+    /**
+     * The databases of objects and states in the settings of each running host (`iobroker.json`, read with the host
+     * command `readBaseSettings`). The database server of js-controller (jsonl, file) knows no password, so one that
+     * listens on the network lets everybody there read and change everything; a Redis that is not on the host
+     * itself should have a password. Only whether a password is set is looked at.
+     */
+    async securityDatabases(objects) {
+        const hosts = [...objects.values()].filter(obj => obj.type === 'host');
+        const alive = await this.readStates(hosts.map(obj => `${obj._id}.alive`));
+        const findings = [];
+        for (const obj of hosts) {
+            // a host that does not run is reported by the check "hosts"
+            if (!alive[`${obj._id}.alive`]?.val) {
+                continue;
+            }
+            const host = obj._id.replace(/^system\.host\./, '');
+            let config;
+            try {
+                config = (await this.hostRequest(host, 'readBaseSettings', null))?.config;
+            }
+            catch (e) {
+                findings.push({
+                    severity: 'info',
+                    scope: 'security',
+                    id: obj._id,
+                    message: `The database settings of ${host} cannot be read: ${e instanceof Error ? e.message : String(e)}`,
+                });
+                continue;
+            }
+            // The addresses of the host tell its own database server from the one of another host it connects to
+            const own = new Set();
+            const interfaces = (obj.native?.hardware?.networkInterfaces || {});
+            for (const list of Object.values(interfaces)) {
+                for (const one of list || []) {
+                    if (one?.address) {
+                        own.add(one.address);
+                    }
+                }
+            }
+            const multihost = !!config?.multihostService?.enabled;
+            for (const kind of ['objects', 'states']) {
+                const db = config?.[kind];
+                if (!db) {
+                    continue;
+                }
+                const addresses = (Array.isArray(db.host) ? db.host : [db.host ?? '']).map(String);
+                const port = Array.isArray(db.port) ? db.port.join(', ') : db.port;
+                if (db.type === 'jsonl' || db.type === 'file') {
+                    const address = addresses[0];
+                    const all = McpServer.isAnyAddress(address);
+                    if (McpServer.isLoopback(address) || (!all && !own.has(address))) {
+                        continue;
+                    }
+                    findings.push({
+                        severity: multihost ? 'warning' : 'error',
+                        scope: 'security',
+                        id: obj._id,
+                        message: `The ${kind} database of ${host} (${db.type}) listens ${all ? 'on all interfaces' : `on ${address}`} ` +
+                            `(port ${port}) without password: everyone in the network can read and change all ${kind}${multihost
+                                ? '. Multihost needs it; only the other hosts should reach the port (firewall)'
+                                : ''}`,
+                    });
+                }
+                else if (db.type === 'redis' &&
+                    !db.options?.auth_pass &&
+                    addresses.some(address => !McpServer.isLoopback(address))) {
+                    findings.push({
+                        severity: 'warning',
+                        scope: 'security',
+                        id: obj._id,
+                        message: `${host} uses the Redis ${kind} database at ${addresses.join(', ')} (port ${port}) without password`,
+                    });
+                }
+            }
+        }
+        return findings;
+    }
+    /** The members of the group administrator, and whether the user admin still has the default password. */
+    async securityUsers(objects) {
+        const findings = [];
+        const members = objects.get('system.group.administrator')?.common?.members || [];
+        const enabled = members.filter(id => {
+            const user = objects.get(id);
+            return user?.type === 'user' && user.common?.enabled !== false;
+        });
+        if (enabled.length) {
+            findings.push({
+                severity: 'info',
+                scope: 'security',
+                id: 'system.group.administrator',
+                message: `${enabled.length} user(s) are administrators: ${McpServer.nameList(enabled.map(id => id.replace(/^system\.user\./, '')))}`,
+            });
+        }
+        const admin = objects.get('system.user.admin');
+        if (admin?.type === 'user' && admin.common?.enabled !== false) {
+            // js-controller compares the password; the hash is not read here
+            const answer = await this.adapter.checkPasswordAsync('admin', DEFAULT_ADMIN_PASSWORD);
+            if (Array.isArray(answer) ? answer[0] === true : answer === true) {
+                findings.push({
+                    severity: 'error',
+                    scope: 'security',
+                    id: 'system.user.admin',
+                    message: 'The user admin still has the default password of the installation',
+                });
+            }
+        }
+        return findings;
+    }
+    /**
+     * The OAuth clients registered at the web servers (`<instance>.oauth.clients.<id>`), and the open MCP sessions
+     * the MCP servers report in `<prefix>.clients`.
+     */
+    async securitySessions(objects) {
+        const findings = [];
+        const clients = new Map();
+        for (const obj of objects.values()) {
+            const instance = obj._id.match(/^([^.]+\.\d+)\.oauth\.clients\.[^.]+$/)?.[1];
+            const client = obj.native?.client;
+            if (!instance || !client?.client_id) {
+                continue;
+            }
+            const hosts = [
+                ...new Set((Array.isArray(client.redirect_uris) ? client.redirect_uris : []).map((uri) => {
+                    try {
+                        return new URL(String(uri)).host;
+                    }
+                    catch {
+                        return '';
+                    }
+                })),
+            ].filter(Boolean);
+            const name = String(client.client_name || client.client_id);
+            clients.set(instance, [
+                ...(clients.get(instance) || []),
+                hosts.length ? `${name} (${hosts.join(', ')})` : name,
+            ]);
+        }
+        for (const [instance, names] of clients) {
+            findings.push({
+                severity: 'info',
+                scope: 'security',
+                id: instance,
+                message: `${names.length} OAuth client(s) are registered at ${instance}: ${McpServer.nameList(names)}`,
+            });
+        }
+        const ids = [...objects.keys()].filter(id => id.endsWith('.clients') &&
+            objects.get(id)?.type === 'state' &&
+            objects.has(`${id.slice(0, -'.clients'.length)}.sessions`));
+        const states = await this.readStates(ids);
+        for (const id of ids) {
+            let sessions;
+            try {
+                sessions = JSON.parse(String(states[id]?.val ?? '[]'));
+            }
+            catch {
+                continue;
+            }
+            if (!Array.isArray(sessions) || !sessions.length) {
+                continue;
+            }
+            const prefix = id.slice(0, -'.clients'.length);
+            const names = sessions.map(session => `${session.user} with ${session.client}${session.since ? ` since ${new Date(session.since).toISOString().slice(0, 16)}Z` : ''}`);
+            findings.push({
+                severity: 'info',
+                scope: 'security',
+                id: prefix,
+                message: `${sessions.length} MCP session(s) are open at ${prefix}: ${McpServer.nameList(names)}`,
+            });
+        }
+        return findings;
+    }
     /** States without object (left over from deleted objects or instances). */
     async diagnoseOrphans() {
         const { orphans } = await this.findOrphanStates('*');
@@ -6182,11 +6998,14 @@ class McpServer {
     }
     /**
      * Normalize a script id: `script.js.common.lights`, `common.lights` or `lights` (folder `common`).
+     * A full id like `script.js.lights` addresses the root folder.
      * Every segment is reduced to the characters the javascript editor uses for ids.
      */
     static scriptId(id) {
-        let path = id.trim().replace(/^script\.js\./, '');
-        if (!path.includes('.')) {
+        const trimmed = id.trim();
+        const isFullId = trimmed.startsWith('script.js.');
+        let path = trimmed.replace(/^script\.js\./, '');
+        if (!isFullId && !path.includes('.')) {
             path = `common.${path}`;
         }
         const segments = path.split('.').map(segment => segment.trim().replace(/[^\p{L}\p{N}_-]/gu, '_'));

@@ -435,7 +435,9 @@ export default class McpServer {
      *
      * @returns the matching lines plus the time of the newest line in the read window and the file size, so a
      *          log file that is no longer written (e.g. the host still reads the one before a rotation) shows, and
-     *          `rotated`: whether the rotated files were searched and what is missing
+     *          `rotated`: whether the rotated files were searched and what is missing. `oldestTs`: from this time on
+     *          the lines read are complete - the first line of the tail, or with the rotated files from_ts, the day of
+     *          the oldest log file or the oldest entry `searchLogs` returned when it had to leave out older ones.
      */
     private getLogs;
     /**
@@ -490,6 +492,25 @@ export default class McpServer {
     private searchObjects;
     private listDevices;
     private historyQuery;
+    /** A time as ISO 8601 in the time zone of the host, e.g. "2026-12-16T03:00:12+01:00". */
+    private static localTime;
+    /**
+     * The instance whose device or service a state belongs to, e.g. "hue.0" for "hue.0.light.on". None for
+     * aliases, user data, the states of scripts and system states: nobody confirms a command to them.
+     */
+    private static ownerInstance;
+    /**
+     * Who wrote a state, from its `from`, `user` and `c`: an instance, the MCP, the command line, a script (the
+     * javascript adapter puts the ID of the script into `c`) or a user interface.
+     *
+     * @param scriptNames the names of the scripts by their ID
+     */
+    private static describeWriter;
+    /**
+     * Why a state changed or did not change around a time: who wrote it, its history, commands that were not
+     * confirmed, the instance of the device, the scripts, scenes and aliases that use it and the log of that time.
+     */
+    private explainState;
     private listInstances;
     /** List installed adapters (system.adapter.<name> objects, no instances). */
     private listAdapters;
@@ -750,6 +771,47 @@ export default class McpServer {
     private diagnoseNotifications;
     /** The sources that logged errors in the last hours, with their count and last message. */
     private diagnoseLogs;
+    /** Whether the user of the request is an administrator: `admin` or a member of the group administrator. */
+    private isAdministrator;
+    /** Whether only the host itself can reach this address. */
+    private static isLoopback;
+    /** Whether a bind address means all interfaces. */
+    private static isAnyAddress;
+    /** The first {@link SECURITY_LIST_COUNT} names and how many more there are. */
+    private static nameList;
+    /**
+     * The security of the installation: web servers, certificates, databases, users, OAuth clients and MCP sessions.
+     * It reads the settings of the hosts and checks the password of `admin`, so it is only for administrators. No
+     * password, key or token is returned.
+     */
+    private diagnoseSecurity;
+    /**
+     * Enabled instances with a web server of their own (`bind` and `port` in their settings, and `auth` or `secure`)
+     * that can be reached from the network without login, or with login but without HTTPS. An instance that runs in
+     * a web instance (`webInstance`) is checked with that one. An address made public (`publicUrl`, for OAuth) at
+     * the instance or at an extension that runs in it makes the finding more severe.
+     */
+    private static securityWebServers;
+    /**
+     * Certificates of the enabled instances with HTTPS that expired or expire soon: the one named in `certPublic`,
+     * or with `leCollection` the collections of Let's Encrypt (acme adapter), both in `system.certificates`.
+     * A certificate given as a path to a file is not checked.
+     */
+    private static securityCertificates;
+    /**
+     * The databases of objects and states in the settings of each running host (`iobroker.json`, read with the host
+     * command `readBaseSettings`). The database server of js-controller (jsonl, file) knows no password, so one that
+     * listens on the network lets everybody there read and change everything; a Redis that is not on the host
+     * itself should have a password. Only whether a password is set is looked at.
+     */
+    private securityDatabases;
+    /** The members of the group administrator, and whether the user admin still has the default password. */
+    private securityUsers;
+    /**
+     * The OAuth clients registered at the web servers (`<instance>.oauth.clients.<id>`), and the open MCP sessions
+     * the MCP servers report in `<prefix>.clients`.
+     */
+    private securitySessions;
     /** States without object (left over from deleted objects or instances). */
     private diagnoseOrphans;
     /**
@@ -807,6 +869,7 @@ export default class McpServer {
     private clearNotifications;
     /**
      * Normalize a script id: `script.js.common.lights`, `common.lights` or `lights` (folder `common`).
+     * A full id like `script.js.lights` addresses the root folder.
      * Every segment is reduced to the characters the javascript editor uses for ids.
      */
     private static scriptId;
