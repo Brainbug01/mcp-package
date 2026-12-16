@@ -4735,15 +4735,18 @@ export default class McpServer {
             const result = await this.searchRotatedLogs(params, limit, logs.length, searchIsText);
             rotated = result.info;
             if (result.entries) {
-                // `searchLogs` reads the current file too: take from it only what is older than the tail. An entry
-                // of the same millisecond as the first one of the tail may lie before the start of the tail.
-                const tailStart = tail.length ? tail[0].ts : Infinity;
-                const key = (log: LogEntry): string => `${log.level}|${log.message}`;
-                const atTailStart = new Set(tail.filter(log => log.ts === tailStart).map(key));
+                // `searchLogs` reads the current file too: take from it what is not in the tail, and nothing logged
+                // after the tail was read. The file is not strictly in time order (several processes write it), so
+                // compare the entries themselves instead of cutting at the time of the first line of the tail.
+                const key = (log: LogEntry): string => `${log.ts}|${log.level}|${log.message}`;
+                const inTail = new Set(tail.map(key));
+                const tailEnd = tail.reduce((max, log) => Math.max(max, log.ts), -Infinity);
                 const older = result.entries.filter(
-                    log => log.ts < tailStart || (log.ts === tailStart && !atTailStart.has(key(log))),
+                    log => !inTail.has(key(log)) && (!tail.length || log.ts <= tailEnd),
                 );
-                logs = filter(older).concat(logs);
+                logs = filter(older)
+                    .concat(logs)
+                    .sort((a, b) => a.ts - b.ts);
                 // `searchLogs` returned only its newest matches. As long as `limit` lines are left in the window,
                 // they are the newest of the window; with fewer, older ones may be missing.
                 const oldestTs = rotated.oldestTs as number | null | undefined;

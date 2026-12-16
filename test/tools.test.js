@@ -303,6 +303,34 @@ describe('reading tools', () => {
             );
         });
 
+        it('merges by the entries, as the log file is not strictly in time order', async () => {
+            // the first line of the tail is newer than the next one, as when two processes write at the same time
+            ctx.hostLogs.unshift('2026-06-12 11:46:39.900  - info: hue.0 (1235) Written first');
+            useHost('8.0.0', () => ({
+                lines: [
+                    '2026-06-12 02:00:00.000  - info: hm-rpc.0 (1200) Connected',
+                    // before the tail in the file, but newer than the first line of the tail
+                    '2026-06-12 11:46:39.950  - info: admin.0 (1236) Just before the tail',
+                    // part of the tail: older than its first line
+                    '2026-06-12 11:46:39.802  - error: hm-rpc.0 (1234) Init not possible',
+                ],
+                truncated: false,
+                files: 2,
+                until: Date.now(),
+            }));
+            const data = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs, level: ['info', 'error'] });
+            assert.deepEqual(
+                data.logs.map(entry => entry.message),
+                [
+                    'hm-rpc.0 (1200) Connected',
+                    'hm-rpc.0 (1234) Init not possible',
+                    'hue.0 (1235) Written first',
+                    'admin.0 (1236) Just before the tail',
+                    'admin.0 (1236) Server listening on port 8081',
+                ],
+            );
+        });
+
         it('does not attach an entry it cannot parse to the entry before it', async () => {
             useHost('8.0.0', () => ({
                 lines: [
