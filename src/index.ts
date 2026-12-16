@@ -2360,7 +2360,7 @@ export default class McpServer {
                     '`search` in the message. When a filter is set, a larger window of the log is scanned so the ' +
                     'matching lines are not hidden behind debug spam. If the current log file does not reach back ' +
                     'to `from_ts`, the rotated log files of the previous days are searched too (js-controller ' +
-                    '8.0.0 or newer); `rotatedFiles` tells whether that happened and what may be missing. ' +
+                    '8.0.0 or newer); `rotatedFiles` tells whether that happened, what may be missing and where the log files begin. ' +
                     '`logFile` tells the time of the newest line in the file and its size: if they do not change ' +
                     'between calls, the host does not see new log lines.',
                 inputSchema: {
