@@ -115,6 +115,157 @@ describe('reading tools', () => {
         assert.match(invalid.json.error, /Invalid regular expression/);
     });
 
+    describe('get_logs with rotated log files (#54)', () => {
+        /** Start of the tail of the current log file in the mock */
+        const tailStart = new Date('2026-06-12T11:46:39.802').getTime();
+        /** Entries of the day before, as `searchLogs` returns them: oldest first, a stack trace joined by \n */
+        const rotatedLines = [
+            '2026-06-11 22:10:00.000  - \x1b[31merror\x1b[39m: hm-rpc.0 (1200) Init not possible',
+            '2026-06-11 23:15:00.000  - warn: hm-rpc.0 (1200) Reconnect failed\nError: timeout\n    at socket.js:1:1',
+            '2026-06-12 02:00:00.000  - info: hm-rpc.0 (1200) Connected',
+            // also in the tail: `searchLogs` reads the current file too
+            '2026-06-12 11:46:39.802  - error: hm-rpc.0 (1234) Init not possible',
+        ];
+        const fromTs = new Date('2026-06-11T22:00:00.000').getTime();
+
+        /** Let the host of the mock run js-controller `version`, answering `searchLogs` like `answer` */
+        const useHost = (version, answer) => {
+            ctx.objects['system.host.testhost'].common.installedVersion = version;
+            ctx.logSearch.answer = answer || null;
+        };
+
+        it('only reads the current file on js-controller 7 and tells that older entries need 8.0.0', async () => {
+            const data = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs });
+            assert.equal(data.logs.length, 4);
+            assert.equal(data.rotatedFiles.searched, false);
+            assert.match(data.rotatedFiles.hint, /js-controller 8\.0\.0 or newer.*installed: 7\.0\.6/);
+            assert.deepEqual(ctx.logSearch.sent, []);
+
+            // a pre-release of 8.0.0 may not know `searchLogs` either
+            useHost('8.0.0-alpha.5', () => ({ lines: [], truncated: false, files: 1, until: Date.now() }));
+            const alpha = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs });
+            assert.equal(alpha.rotatedFiles.searched, false);
+            assert.deepEqual(ctx.logSearch.sent, []);
+        });
+
+        it('does not search the rotated files when the current file reaches back to from_ts', async () => {
+            useHost('8.0.0', () => ({ lines: rotatedLines, truncated: false, files: 2, until: Date.now() }));
+            const data = await callOk(ctx.mcp, 'get_logs', { from_ts: tailStart });
+            assert.equal(data.logs.length, 4);
+            assert.equal(data.rotatedFiles, undefined);
+            assert.deepEqual(ctx.logSearch.sent, []);
+        });
+
+        it('takes older entries from searchLogs and sends the filters that map exactly', async () => {
+            useHost('8.0.0', () => ({ lines: rotatedLines, truncated: false, files: 2, until: Date.now() }));
+            const before = Date.now();
+            const data = await callOk(ctx.mcp, 'get_logs', {
+                from_ts: fromTs,
+                level: ['warn', 'error'],
+                adapter: 'hm-rpc.0',
+                search: 'n',
+                limit: 50,
+            });
+            assert.equal(ctx.logSearch.sent.length, 1);
+            const sent = ctx.logSearch.sent[0];
+            assert.equal(sent.host, 'system.host.testhost');
+            assert.equal(sent.level, 'warn');
+            assert.equal(sent.source, 'hm-rpc.0');
+            assert.equal(sent.text, 'n');
+            assert.equal(sent.maxRows, 50, 'every filter maps exactly: no more than limit');
+            // from 22:00 of the day before until now, a little more
+            const hours = (before - fromTs) / 3_600_000;
+            assert.ok(sent.hours >= hours && sent.hours < hours + 0.1, `hours ${sent.hours}`);
+
+            assert.deepEqual(
+                data.logs.map(entry => [entry.level, entry.source, entry.message.split('\n')[0]]),
+                [
+                    ['error', 'hm-rpc.0', 'hm-rpc.0 (1200) Init not possible'],
+                    ['warn', 'hm-rpc.0', 'hm-rpc.0 (1200) Reconnect failed'],
+                    // from the tail, not twice
+                    ['error', 'hm-rpc.0', 'hm-rpc.0 (1234) Init not possible'],
+                ],
+            );
+            assert.equal(
+                data.logs[1].message,
+                'hm-rpc.0 (1200) Reconnect failed\nError: timeout\n    at socket.js:1:1',
+            );
+            assert.deepEqual(data.rotatedFiles, { searched: true, files: 2, truncated: false });
+        });
+
+        it('filters what searchLogs cannot filter and then asks for as many entries as possible', async () => {
+            useHost('8.0.0', () => ({ lines: rotatedLines, truncated: false, files: 2, until: Date.now() }));
+            const data = await callOk(ctx.mcp, 'get_logs', {
+                from_ts: fromTs,
+                level: ['error', 'info'],
+                adapter: 'hm-rpc',
+                search: '/init|connected/i',
+            });
+            const sent = ctx.logSearch.sent[0];
+            assert.equal(sent.level, 'info', 'the least severe level of the list');
+            assert.equal(sent.source, undefined, 'an adapter name without instance is no exact source');
+            assert.equal(sent.text, undefined, 'a regular expression is no text');
+            assert.equal(sent.maxRows, 5000);
+            assert.deepEqual(
+                data.logs.map(entry => entry.message),
+                ['hm-rpc.0 (1200) Init not possible', 'hm-rpc.0 (1200) Connected', 'hm-rpc.0 (1234) Init not possible'],
+            );
+        });
+
+        it('returns only the window from_ts..to_ts', async () => {
+            useHost('8.0.0', () => ({ lines: rotatedLines, truncated: false, files: 2, until: Date.now() }));
+            const data = await callOk(ctx.mcp, 'get_logs', {
+                from_ts: fromTs,
+                to_ts: new Date('2026-06-12T03:00:00.000').getTime(),
+                limit: 10,
+            });
+            assert.equal(ctx.logSearch.sent[0].maxRows, 5000, 'searchLogs has no end of the window');
+            assert.deepEqual(
+                data.logs.map(entry => entry.ts),
+                [
+                    new Date('2026-06-11T22:10:00.000').getTime(),
+                    new Date('2026-06-11T23:15:00.000').getTime(),
+                    new Date('2026-06-12T02:00:00.000').getTime(),
+                ],
+            );
+
+            const without = await call(ctx.mcp, 'get_logs', { to_ts: tailStart });
+            assert.equal(without.isError, true);
+            assert.match(without.json.error, /to_ts needs from_ts/);
+            const reversed = await call(ctx.mcp, 'get_logs', { from_ts: tailStart, to_ts: fromTs });
+            assert.equal(reversed.isError, true);
+            assert.match(reversed.json.error, /later than from_ts/);
+        });
+
+        it('tells when searchLogs returned only the newest entries and older ones of the window are missing', async () => {
+            // only the newest entries, all of them after the end of the window
+            useHost('8.0.0', () => ({ lines: rotatedLines.slice(2), truncated: true, files: 1, until: Date.now() }));
+            const data = await callOk(ctx.mcp, 'get_logs', {
+                from_ts: fromTs,
+                to_ts: new Date('2026-06-12T01:00:00.000').getTime(),
+            });
+            assert.deepEqual(data.logs, []);
+            assert.equal(data.rotatedFiles.truncated, true);
+            assert.equal(data.rotatedFiles.oldestTs, new Date('2026-06-12T02:00:00.000').getTime());
+            assert.match(data.rotatedFiles.hint, /may be missing/);
+
+            // enough entries for `limit`: they are the newest of the window, nothing is missing
+            // (4 entries of the current file and 1 of searchLogs)
+            const full = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs, limit: 5 });
+            assert.equal(full.logs.length, 5);
+            assert.equal(full.rotatedFiles.truncated, true);
+            assert.equal(full.rotatedFiles.hint, undefined);
+        });
+
+        it('returns the current file when searchLogs fails', async () => {
+            useHost('8.0.0', () => ({ error: 'This host does not write a log file' }));
+            const failed = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs });
+            assert.equal(failed.logs.length, 4);
+            assert.equal(failed.rotatedFiles.searched, false);
+            assert.match(failed.rotatedFiles.hint, /could not be searched: This host does not write a log file/);
+        });
+    });
+
     it('system_info reports the js-controller version and instance count', async () => {
         const data = await callOk(ctx.mcp, 'system_info', {});
         assert.equal(data.js_controller, '7.0.6');

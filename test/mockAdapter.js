@@ -224,6 +224,12 @@ function createMockAdapter() {
         '4096',
     ];
     /**
+     * `searchLogs` messages sent to a host (js-controller 8), and how the simulated host answers: `answer(message)`
+     * returns the result, `{ error }` or `undefined` for no answer. Without `answer` the host does not know the
+     * command, like js-controller 7.
+     */
+    const logSearch = { sent: [], answer: null };
+    /**
      * `cmdExec` messages sent to a host (`install_package`), and how the simulated host answers:
      * with `exitCode`, or not at all when `reply` is false.
      */
@@ -509,6 +515,14 @@ function createMockAdapter() {
                 callback(hostLogs.slice());
                 return;
             }
+            if (command === 'searchLogs' && logSearch.answer) {
+                logSearch.sent.push({ host, ...message });
+                const answer = logSearch.answer(message);
+                if (answer !== undefined) {
+                    setImmediate(() => callback(answer));
+                }
+                return;
+            }
             if (command === 'getNotifications') {
                 callback({ result: JSON.parse(JSON.stringify(notifications)) });
                 return;
@@ -611,6 +625,7 @@ function createMockAdapter() {
         extended,
         messages,
         hostLogs,
+        logSearch,
     };
 }
 

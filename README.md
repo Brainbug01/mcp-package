@@ -245,7 +245,7 @@ Point your MCP client at:
 | `read_file`                 | Read a file from an adapter file storage (optional base64); large files are read in chunks via `offset`/`length` (default 512 KiB per call) — the result carries `size`, `sha256`, `truncated` and `nextOffset`; `download: true` returns a download link instead |
 | `list_files`                | List a directory in an adapter file storage                                                                                                                                                                                                          |
 | `file_exists`               | Check whether a file exists in an adapter file storage                                                                                                                                                                                               |
-| `get_logs`                  | Retrieve recent ioBroker log lines; optional filters by `level` (error/warn/info/debug), source `adapter`, start time (`from_ts`) and `search` in the message (text, or `/regex/flags`); `logFile` tells the time of the newest line and the file size                                                            |
+| `get_logs`                  | Retrieve recent ioBroker log lines; optional filters by `level` (error/warn/info/debug), source `adapter`, time window (`from_ts`, `to_ts`) and `search` in the message (text, or `/regex/flags`); `logFile` tells the time of the newest line and the file size. If the current log file does not reach back to `from_ts`, the rotated log files are searched too (js-controller 8.0.0 or newer, `rotatedFiles`) |
 | `write_log`                 | Write a message to the ioBroker log                                                                                                                                                                                                                  |
 | `system_info`               | Get system and js-controller information                                                                                                                                                                                                             |
 | `list_adapter_updates`      | List installed adapters that have a newer version in the active repository, with the release notes of the versions in between and the requirements (Node.js, js-controller, adapters); optional `adapter`, `news`, `language`, `offset`              |
@@ -392,6 +392,9 @@ client calls it and its result is verified:
     Placeholder for the next version (at the beginning of the line):
     ### **WORK IN PROGRESS**
 -->
+### **WORK IN PROGRESS**
+* (@Brainbug01) `get_logs` reads the rotated log files of the previous days when the current one does not reach back to `from_ts`, with the host command `searchLogs` of js-controller 8.0.0 or newer; the new option `to_ts` ends the time window, and `rotatedFiles` tells whether the rotated files were searched and whether entries may be missing (#54)
+
 ### 1.12.0 (2026-12-14)
 * (@GermanBluefox) `list_adapter_updates` returns the release notes of the versions between the installed and the available one and what the available version requires (Node.js, js-controller, other adapters), with the new options `adapter`, `news`, `language` and `offset` (#38)
 * (@GermanBluefox) Notes of the administrator about the installation (`installationNotes`, up to 2000 characters) are offered as the prompt `installation_notes` and the resource `iobnotes://installation` (#37)
