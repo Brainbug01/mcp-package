@@ -41,6 +41,7 @@ const ALL_TOOLS = [
     'list_functions',
     'list_hosts',
     'list_instances',
+    'list_backups',
     'list_notifications',
     'diagnose',
     'list_rooms',
@@ -49,6 +50,7 @@ const ALL_TOOLS = [
     'ping_host',
     'read_file',
     'rename_file',
+    'repair_history',
     'replace_id',
     'restart_instance',
     'run_script',
@@ -60,8 +62,10 @@ const ALL_TOOLS = [
     'set_script',
     'set_state',
     'set_states',
+    'start_backup',
     'start_instance',
     'stop_instance',
+    'storage_usage',
     'system_info',
     'upgrade_adapter',
     'wait_for_state',
@@ -70,7 +74,7 @@ const ALL_TOOLS = [
 ];
 
 /** Tools gated behind `allowSetState`. */
-const STATE_WRITE_TOOLS = ['set_state', 'set_states', 'clear_notifications'];
+const STATE_WRITE_TOOLS = ['set_state', 'set_states', 'clear_notifications', 'start_backup'];
 
 /** The state-writing tools whose destructive hint `setStateDestructive` controls. */
 const SET_STATE_TOOLS = ['set_state', 'set_states'];
@@ -81,6 +85,7 @@ const OBJECT_CHANGE_TOOLS = [
     'delete_object',
     'delete_orphan_states',
     'replace_id',
+    'repair_history',
     'create_state',
     'create_scene',
     'create_alias',
@@ -136,6 +141,8 @@ const READ_ONLY_TOOLS = [
     'find_orphan_states',
     'find_usages',
     'explain_state',
+    'storage_usage',
+    'list_backups',
 ];
 
 describe('tool metadata', () => {

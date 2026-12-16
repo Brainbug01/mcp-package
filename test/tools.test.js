@@ -3895,3 +3895,452 @@ describe('explain_state', () => {
         assert.match(badTime.text, /Invalid time \\"yesterday night\\"/);
     });
 });
+
+describe('storage_usage', () => {
+    let ctx;
+
+    beforeEach(async () => {
+        ctx = await startMcp();
+    });
+
+    afterEach(async () => {
+        await ctx.mcp.close();
+    });
+
+    it('measures the objects and states per owner, with the largest ones', async () => {
+        const ts = Date.now();
+        ctx.objects['0_userdata.0.big'] = {
+            _id: '0_userdata.0.big',
+            type: 'state',
+            common: { name: 'Big', type: 'string', role: 'json', read: true, write: true },
+            native: {},
+        };
+        ctx.states['0_userdata.0.big'] = { val: 'x'.repeat(10_000), ack: true, ts };
+        ctx.objects['system.adapter.admin.0.alive'] = {
+            _id: 'system.adapter.admin.0.alive',
+            type: 'state',
+            common: { name: 'alive', type: 'boolean', role: 'indicator.state', read: true, write: true },
+            native: {},
+        };
+        const data = await callOk(ctx.mcp, 'storage_usage', { top: 3 });
+        assert.deepEqual(data.checked, ['objects', 'states']);
+        assert.equal(data.failed, undefined, JSON.stringify(data.failed));
+
+        const ids = Object.keys(ctx.objects).filter(id => !id.startsWith('_design/'));
+        assert.equal(data.objects.count, ids.length);
+        assert.equal(data.objects.byType.state, ids.filter(id => ctx.objects[id].type === 'state').length);
+        assert.equal(data.objects.byOwner.length, 3);
+        const all = await callOk(ctx.mcp, 'storage_usage', { scope: ['objects'], top: 100 });
+        const hue = all.objects.byOwner.find(owner => owner.owner === 'hue.0');
+        assert.equal(hue?.count, 3, JSON.stringify(all.objects.byOwner));
+        assert.ok(data.objects.bytes >= data.objects.byOwner.reduce((sum, owner) => sum + owner.bytes, 0));
+
+        // like js-controller, only the states with an object
+        assert.equal(data.states.count, Object.keys(ctx.states).filter(id => ctx.objects[id]?.type === 'state').length);
+        assert.equal(data.states.byOwner[0].owner, '0_userdata.0');
+        assert.equal(data.states.largest[0].id, '0_userdata.0.big');
+        assert.ok(data.states.largest[0].bytes > 10_000);
+        // the states of an instance belong to it, as its own objects do
+        assert.ok(
+            data.states.byOwner.some(owner => owner.owner === 'admin.0'),
+            JSON.stringify(data.states.byOwner),
+        );
+    });
+
+    it('asks the history adapters for their statistics only when named', async () => {
+        const instance = (id, common) => ({ _id: `system.adapter.${id}`, type: 'instance', common, native: {} });
+        ctx.objects['system.adapter.history.0'] = instance('history.0', {
+            name: 'history',
+            enabled: true,
+            supportedMessages: { help: true },
+        });
+        // an older sql without the message help
+        ctx.objects['system.adapter.sql.0'] = instance('sql.0', { name: 'sql', enabled: true });
+        ctx.messages.commands = ['getDpStatistics'];
+        const sendToAsync = ctx.adapter.sendToAsync;
+        const asked = [];
+        ctx.adapter.sendToAsync = (target, command, message, options) => {
+            if (command === 'getDpStatistics') {
+                asked.push(target);
+                return Promise.resolve({
+                    success: true,
+                    result: [
+                        { id: 'hue.0.light.state', count: 10, bytes: 100, firstTs: 1, lastTs: 2, status: 'active' },
+                        { id: 'hue.0.gone', count: 5, bytes: 500, status: 'objectMissing' },
+                    ],
+                    summary: { datapoints: 2, values: 15, bytes: 600, byStatus: { active: 1, objectMissing: 1 } },
+                });
+            }
+            return sendToAsync(target, command, message, options);
+        };
+
+        const without = await callOk(ctx.mcp, 'storage_usage', {});
+        assert.equal(without.history, undefined);
+        assert.deepEqual(asked, []);
+
+        const data = await callOk(ctx.mcp, 'storage_usage', { scope: ['history'] });
+        assert.deepEqual(data.checked, ['history']);
+        assert.equal(data.objects, undefined);
+        assert.deepEqual(asked, ['history.0']);
+        assert.deepEqual(data.history, [
+            {
+                instance: 'history.0',
+                summary: { datapoints: 2, values: 15, bytes: 600, byStatus: { active: 1, objectMissing: 1 } },
+                largest: [
+                    { id: 'hue.0.gone', values: 5, bytes: 500, from: null, to: null, status: 'objectMissing' },
+                    { id: 'hue.0.light.state', values: 10, bytes: 100, from: 1, to: 2, status: 'active' },
+                ],
+            },
+        ]);
+        assert.equal(data.failed.length, 1);
+        assert.equal(data.failed[0].instance, 'sql.0');
+        assert.match(data.failed[0].error, /sql\.0 cannot count its values/);
+    });
+});
+
+describe('list_backups and start_backup', () => {
+    let ctx;
+
+    beforeEach(async () => {
+        ctx = await startMcp();
+        const ts = Date.now();
+        ctx.objects['system.adapter.backitup.0'] = {
+            _id: 'system.adapter.backitup.0',
+            type: 'instance',
+            common: { name: 'backitup', enabled: true, supportedMessages: { help: true } },
+            native: { ccuEnabled: false },
+        };
+        Object.assign(ctx.states, {
+            'system.adapter.backitup.0.alive': { val: true, ack: true, ts },
+            'backitup.0.oneClick.iobroker': { val: false, ack: true, ts },
+            'backitup.0.output.line': { val: '[EXIT] 0', ack: true, ts },
+            'backitup.0.history.iobrokerLastTime': { val: '16.12.2026 03:00', ack: true, ts },
+            'backitup.0.history.iobrokerSuccess': { val: true, ack: true, ts },
+            'backitup.0.info.iobrokerNextTime': { val: '17.12.2026 03:00', ack: true, ts },
+            'backitup.0.history.json': {
+                val: JSON.stringify([
+                    {
+                        date: '16.12.2026 03:00',
+                        name: 'iobroker_2026_12_16-03_00_10_backupiobroker.tar.gz',
+                        type: 'iobroker',
+                        storage: 'local',
+                        filesize: '5 MB',
+                        filesizeBytes: 5_000_000,
+                        error: 'none',
+                        timestamp: 1_797_000_000_000,
+                    },
+                    {
+                        date: '15.12.2026 03:00',
+                        name: 'iobroker_2026_12_15-03_00_10_backupiobroker.tar.gz',
+                        type: 'iobroker',
+                        storage: 'dropbox',
+                        filesize: 0,
+                        error: 'ENOSPC',
+                        timestamp: 1_796_900_000_000,
+                    },
+                ]),
+                ack: true,
+                ts,
+            },
+        });
+    });
+
+    afterEach(async () => {
+        await ctx.mcp.close();
+    });
+
+    it('lists the last and next runs, and with stored the files in the storages', async () => {
+        const data = await callOk(ctx.mcp, 'list_backups', {});
+        assert.equal(data.instance, 'backitup.0');
+        assert.equal(data.alive, true);
+        assert.deepEqual(data.backups, {
+            iobroker: { running: false, lastTime: '16.12.2026 03:00', lastSuccess: true, nextTime: '17.12.2026 03:00' },
+        });
+        assert.equal(data.progress, '[EXIT] 0');
+        assert.deepEqual(
+            data.runs.map(run => [run.storage, run.size, run.error]),
+            [
+                ['local', 5_000_000, undefined],
+                ['dropbox', 0, 'ENOSPC'],
+            ],
+        );
+        assert.equal(data.stored, undefined);
+
+        const sendToAsync = ctx.adapter.sendToAsync;
+        const messages = [];
+        ctx.adapter.sendToAsync = (target, command, message, options) => {
+            if (command === 'list') {
+                messages.push([target, message]);
+                return Promise.resolve({
+                    error: null,
+                    data: {
+                        local: {
+                            iobroker: [
+                                {
+                                    path: '/backups/iobroker_2026_12_15-03_00_10_backupiobroker.tar.gz',
+                                    name: 'iobroker_2026_12_15-03_00_10_backupiobroker.tar.gz',
+                                    size: 100,
+                                },
+                                {
+                                    path: '/backups/iobroker_2026_12_16-03_00_10_backupiobroker.tar.gz',
+                                    name: 'iobroker_2026_12_16-03_00_10_backupiobroker.tar.gz',
+                                    size: 200,
+                                },
+                            ],
+                            ccu: [],
+                        },
+                    },
+                });
+            }
+            return sendToAsync(target, command, message, options);
+        };
+        const stored = await callOk(ctx.mcp, 'list_backups', { stored: true });
+        assert.deepEqual(stored.stored.local.iobroker.count, 2);
+        assert.deepEqual(stored.stored.local.iobroker.bytes, 300);
+        assert.deepEqual(
+            stored.stored.local.iobroker.files.map(file => file.size),
+            [200, 100],
+        );
+        assert.equal(stored.stored.local.ccu, undefined);
+        await callOk(ctx.mcp, 'list_backups', { storage: 'local' });
+        assert.deepEqual(messages, [
+            ['backitup.0', null],
+            ['backitup.0', 'local'],
+        ]);
+    });
+
+    it('starts a backup once, and refuses what cannot run', async () => {
+        const data = await callOk(ctx.mcp, 'start_backup', {});
+        assert.deepEqual(data, {
+            started: true,
+            instance: 'backitup.0',
+            type: 'iobroker',
+            state: 'backitup.0.oneClick.iobroker',
+            progress: 'backitup.0.output.line',
+        });
+        assert.equal(ctx.states['backitup.0.oneClick.iobroker'].val, true);
+        assert.equal(ctx.states['backitup.0.oneClick.iobroker'].ack, false);
+
+        const again = await callOk(ctx.mcp, 'start_backup', { type: 'iobroker' });
+        assert.equal(again.started, false);
+        assert.equal(again.running, true);
+
+        const ccu = await call(ctx.mcp, 'start_backup', { type: 'ccu' });
+        assert.ok(ccu.isError);
+        assert.match(ccu.text, /Homematic CCU is not set up in backitup\.0/);
+
+        ctx.states['backitup.0.oneClick.iobroker'].val = false;
+        ctx.states['system.adapter.backitup.0.alive'].val = false;
+        const stopped = await call(ctx.mcp, 'start_backup', {});
+        assert.match(stopped.text, /backitup\.0 does not run/);
+
+        const other = await call(ctx.mcp, 'list_backups', { instance: 'admin.0' });
+        assert.match(other.text, /is not an instance of the backup adapter backitup/);
+        delete ctx.objects['system.adapter.backitup.0'];
+        const none = await call(ctx.mcp, 'list_backups', {});
+        assert.match(none.text, /No backup adapter \(backitup\) is installed/);
+    });
+});
+
+describe('repair_history', () => {
+    let ctx;
+    /** The messages sent to the history instance, except `features` */
+    let sent;
+    /** The options of the reads of the history */
+    let reads;
+    /** The stored values of the state */
+    let stored;
+    const minute = 60_000;
+    const start = Date.UTC(2026, 11, 1, 0, 0);
+    const iso = ts => new Date(ts).toISOString();
+
+    beforeEach(async () => {
+        ctx = await startMcp();
+        ctx.objects['hue.0.light.brightness'].common.custom = { 'history.0': { enabled: true } };
+        ctx.objects['system.adapter.history.0'] = {
+            _id: 'system.adapter.history.0',
+            type: 'instance',
+            common: { name: 'history', enabled: true },
+            native: {},
+        };
+        sent = [];
+        reads = [];
+        stored = [];
+        ctx.adapter.getHistoryAsync = (id, options) => {
+            reads.push(options);
+            if (options.returnNewestEntries) {
+                return Promise.resolve({
+                    result: stored.filter(entry => entry.ts <= options.end).slice(-options.count),
+                });
+            }
+            // like history: with the value before start that is added for charts
+            return Promise.resolve({
+                result: stored
+                    .filter(entry => entry.ts <= options.end)
+                    .filter((entry, index, all) => {
+                        const next = all[index + 1];
+                        return entry.ts >= options.start || (next && next.ts >= options.start);
+                    }),
+            });
+        };
+        const sendToAsync = ctx.adapter.sendToAsync;
+        ctx.features = ['update', 'delete', 'deleteRange', 'deleteAll', 'storeState'];
+        ctx.adapter.sendToAsync = (target, command, message, options) => {
+            if (command === 'features') {
+                return Promise.resolve({ supportedFeatures: ctx.features });
+            }
+            if (['delete', 'deleteRange', 'update'].includes(command)) {
+                sent.push({ target, command, message });
+                return Promise.resolve({ success: true });
+            }
+            return sendToAsync(target, command, message, options);
+        };
+    });
+
+    afterEach(async () => {
+        await ctx.mcp.close();
+    });
+
+    it('deletes a range after a preview', async () => {
+        stored = [-1, 0, 1, 2, 3].map(i => ({ ts: start + i * minute, val: 10 + i }));
+        const args = {
+            id: 'hue.0.light.brightness',
+            action: 'delete',
+            start: iso(start),
+            end: iso(start + 2 * minute),
+        };
+        const preview = await callOk(ctx.mcp, 'repair_history', { ...args, dryRun: true });
+        assert.equal(preview.dryRun, true);
+        assert.equal(preview.instance, 'history.0');
+        assert.equal(preview.count, 3);
+        assert.deepEqual(
+            preview.values.map(entry => entry.value),
+            [10, 11, 12],
+        );
+        assert.equal(preview.start, McpServer.historyTime(start));
+        assert.equal(reads[0].instance, 'history.0');
+        assert.equal(reads[0].aggregate, 'none');
+        assert.deepEqual(sent, []);
+
+        const data = await callOk(ctx.mcp, 'repair_history', args);
+        assert.equal(data.deleted, 3);
+        assert.equal(data.values, undefined);
+        assert.deepEqual(sent, [
+            {
+                target: 'history.0',
+                command: 'deleteRange',
+                message: { id: 'hue.0.light.brightness', start, end: start + 2 * minute },
+            },
+        ]);
+    });
+
+    it('deletes only the values above or below a limit', async () => {
+        stored = [10, 99_999, 12, -5000, 13].map((val, i) => ({ ts: start + i * minute, val }));
+        const data = await callOk(ctx.mcp, 'repair_history', {
+            id: 'hue.0.light.brightness',
+            action: 'delete',
+            start: iso(start),
+            above: 1000,
+            below: 0,
+        });
+        assert.equal(data.filter, 'above 1000 or below 0');
+        assert.equal(data.deleted, 2);
+        assert.deepEqual(sent, [
+            {
+                target: 'history.0',
+                command: 'delete',
+                message: [
+                    { id: 'hue.0.light.brightness', ts: start + minute },
+                    { id: 'hue.0.light.brightness', ts: start + 3 * minute },
+                ],
+            },
+        ]);
+    });
+
+    it('shifts the values after a meter reset so that the jump disappears', async () => {
+        stored = [
+            { ts: start - 60 * minute, val: 11_999.5 },
+            { ts: start - minute, val: 12_000 },
+            { ts: start, val: 5 },
+            { ts: start + minute, val: 7.5 },
+            { ts: start + 2 * minute, val: 10.2 },
+        ];
+        const args = { id: 'hue.0.light.brightness', action: 'shift', start: iso(start) };
+        const preview = await callOk(ctx.mcp, 'repair_history', { ...args, dryRun: true });
+        assert.equal(preview.offset, 11_995);
+        assert.deepEqual(preview.before, {
+            ts: start - minute,
+            time: McpServer.historyTime(start - minute),
+            value: 12_000,
+        });
+        assert.deepEqual(
+            preview.values.map(entry => [entry.value, entry.newValue]),
+            [
+                [5, 12_000],
+                [7.5, 12_002.5],
+                [10.2, 12_005.2],
+            ],
+        );
+        assert.deepEqual(sent, []);
+
+        const data = await callOk(ctx.mcp, 'repair_history', args);
+        assert.equal(data.changed, 3);
+        assert.deepEqual(sent, [
+            {
+                target: 'history.0',
+                command: 'update',
+                message: [
+                    { id: 'hue.0.light.brightness', state: { ts: start, val: 12_000 } },
+                    { id: 'hue.0.light.brightness', state: { ts: start + minute, val: 12_002.5 } },
+                    { id: 'hue.0.light.brightness', state: { ts: start + 2 * minute, val: 12_005.2 } },
+                ],
+            },
+        ]);
+
+        sent.length = 0;
+        const given = await callOk(ctx.mcp, 'repair_history', { ...args, offset: 0.1, end: iso(start) });
+        assert.equal(given.changed, 1);
+        assert.deepEqual(sent[0].message, [{ id: 'hue.0.light.brightness', state: { ts: start, val: 5.1 } }]);
+    });
+
+    it('refuses what it cannot do', async () => {
+        stored = [{ ts: start, val: 'on' }];
+        const error = async (args, pattern) => {
+            const result = await call(ctx.mcp, 'repair_history', {
+                id: 'hue.0.light.brightness',
+                action: 'delete',
+                start: iso(start),
+                ...args,
+            });
+            assert.ok(result.isError, result.text);
+            assert.match(result.text, pattern);
+        };
+        await error({ action: 'shift' }, /Only numbers can be shifted/);
+        await error({ offset: 1 }, /`offset` is for the action \\"shift\\"/);
+        await error({ action: 'shift', above: 1 }, /`above` and `below` are for the action \\"delete\\"/);
+        await error({ end: iso(start - minute) }, /`end` is before `start`/);
+        await error({ start: 'last week' }, /Invalid start/);
+        // a day alone is midnight in the time zone of the host, as with a time
+        stored = [];
+        const day = await callOk(ctx.mcp, 'repair_history', {
+            id: 'hue.0.light.brightness',
+            action: 'delete',
+            start: '2026-12-01',
+            end: '2026-12-01T12:00',
+            dryRun: true,
+        });
+        assert.equal(day.start, McpServer.historyTime(new Date(2026, 11, 1).getTime()));
+        assert.equal(day.count, 0);
+        await error({ instance: 'admin.0' }, /"admin\.0\\" is not an instance of history, sql or influxdb/);
+        ctx.features = ['deleteAll'];
+        await error({}, /history\.0 does not support \\"deleteRange\\"/);
+        delete ctx.objects['hue.0.light.brightness'].common.custom;
+        await error({}, /No history instance logs \\"hue\.0\.light\.brightness\\"/);
+        ctx.objects['hue.0.light.brightness'].common.custom = {
+            'history.0': { enabled: true },
+            'sql.0': { enabled: true },
+        };
+        await error({}, /is logged by history\.0, sql\.0: name one/);
+        assert.deepEqual(sent, []);
+    });
+});
