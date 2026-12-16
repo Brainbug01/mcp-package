@@ -515,14 +515,6 @@ function createMockAdapter() {
                 callback(hostLogs.slice());
                 return;
             }
-            if (command === 'searchLogs' && logSearch.answer) {
-                logSearch.sent.push({ host, ...message });
-                const answer = logSearch.answer(message);
-                if (answer !== undefined) {
-                    setImmediate(() => callback(answer));
-                }
-                return;
-            }
             if (command === 'getNotifications') {
                 callback({ result: JSON.parse(JSON.stringify(notifications)) });
                 return;
@@ -546,6 +538,14 @@ function createMockAdapter() {
                             message: { id: message.id, data: cmdExec.exitCode },
                         });
                     });
+                }
+                return;
+            }
+            if (command === 'searchLogs' && logSearch.answer) {
+                logSearch.sent.push({ host, ...message });
+                const answer = logSearch.answer(message);
+                if (answer !== undefined) {
+                    setImmediate(() => callback(answer));
                 }
                 return;
             }
@@ -622,10 +622,10 @@ function createMockAdapter() {
         subscriptions,
         permissions,
         cmdExec,
+        logSearch,
         extended,
         messages,
         hostLogs,
-        logSearch,
     };
 }
 
