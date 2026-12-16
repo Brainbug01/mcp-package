@@ -392,6 +392,9 @@ client calls it and its result is verified:
     Placeholder for the next version (at the beginning of the line):
     ### **WORK IN PROGRESS**
 -->
+### **WORK IN PROGRESS**
+* (@GermanBluefox) Fixed: script tools now accept full ids of scripts in the root folder (`script.js.<name>`) instead of mapping them to `common` (#33)
+
 ### 1.12.0 (2026-12-14)
 * (@GermanBluefox) `list_adapter_updates` returns the release notes of the versions between the installed and the available one and what the available version requires (Node.js, js-controller, other adapters), with the new options `adapter`, `news`, `language` and `offset` (#38)
 * (@GermanBluefox) Notes of the administrator about the installation (`installationNotes`, up to 2000 characters) are offered as the prompt `installation_notes` and the resource `iobnotes://installation` (#37)
