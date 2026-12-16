@@ -544,6 +544,35 @@ export default class McpServer {
      */
     private static sameValue;
     /**
+     * Who an object or state belongs to, for `storage_usage`: the adapter instance ("hue.0", also for
+     * "system.adapter.hue.0.alive"), the host, "script.js", "enum" or the first part of the ID.
+     */
+    private static storageOwner;
+    /** Count and size per owner, and the largest single entries, of objects or states. */
+    private static storageTally;
+    /**
+     * What fills the databases: objects and states per owner with the largest ones, and the statistics of the
+     * history adapters. A part that fails is named in `failed`, the others are still measured.
+     *
+     * @param scopes what to measure; none: objects and states
+     * @param top how many of the largest to list
+     */
+    private storageUsage;
+    /**
+     * The statistics of a history instance (message `getDpStatistics` of history, sql and influxdb): how many logged
+     * states, values and bytes, and the states with the most of them. sql estimates the bytes, influxdb has none.
+     */
+    private historyStatistics;
+    /** The backitup instance to use: the given one, or the first one (an enabled one before a disabled one). */
+    private backupInstance;
+    /**
+     * The backups of backitup: whether one runs, the last and next runs, the history of the runs and, with `stored`
+     * or `storage`, the backup files in the storages (message `list`).
+     */
+    private listBackups;
+    /** Start a backup of backitup by its state `oneClick.<type>`, as the button in its tab does. */
+    private startBackup;
+    /**
      * The states without object. For a pattern, js-controller returns only the states of existing state objects,
      * except in its maintenance mode (only for the admin user), which reads the keys of the states database. The
      * objects are read with the rights of the adapter, as an object the user may not see is still an object. A
@@ -926,6 +955,34 @@ export default class McpServer {
      */
     private checkScriptBeforeSaving;
     private runScript;
+    /** A time of the history as ISO 8601 in the time zone of the host, e.g. "2026-12-16T03:00:12+01:00". */
+    private static historyTime;
+    /** A time given as ISO 8601 (without a time zone in the one of the host, a day alone at midnight), in ms. */
+    private static parseTime;
+    /** a + b without the noise of floating point numbers: rounded to the decimals of the two. */
+    private static addNumbers;
+    /**
+     * The history instance whose values of a state are repaired: the given one, or the one that logs the state.
+     *
+     * @param obj the object of the state
+     * @param instance the instance given in the request
+     */
+    private repairInstance;
+    /** Throw if the history instance does not support a command of `features`, e.g. "update". */
+    private assertHistoryFeature;
+    /**
+     * The stored values of a state between start and end (without the values around them that are added for
+     * charts), oldest first; `more` if there are more than {@link REPAIR_MAX_VALUES}.
+     */
+    private readHistoryValues;
+    /** The newest stored number of a state before a time, if any. */
+    private lastHistoryNumberBefore;
+    /** What `repair_history` would change: the values in the range that are deleted or shifted. */
+    private planHistoryRepair;
+    /** The answer of `repair_history` without changing anything: the range and some of the values. */
+    private static repairPreview;
+    /** Delete or shift the values of the plan, in parts; an error tells how many were done before. */
+    private applyHistoryRepair;
     /** Whether `send_to` may address this instance (by adapter name, instance or `*`). */
     private isSendToAllowed;
     /** Send a message to an adapter instance (`sendTo`) and return its answer. */

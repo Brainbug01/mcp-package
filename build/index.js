@@ -78,12 +78,14 @@ const sendTo = (rights) => !!rights.other?.sendto;
 const TOOL_RIGHTS = {
     set_state: rights => !!rights.state?.write,
     set_states: rights => !!rights.state?.write,
+    start_backup: rights => !!rights.state?.write,
     set_object: objectWrite,
     create_state: objectWrite,
     create_scene: objectWrite,
     create_alias: objectWrite,
     delete_object: rights => !!rights.object?.delete,
     delete_orphan_states: rights => !!rights.state?.delete,
+    repair_history: sendTo,
     write_file: fileWrite,
     rename_file: fileWrite,
     mkdir: fileWrite,
@@ -125,6 +127,16 @@ const STATE_POLL_INTERVAL = 250;
 const UPLOAD_STATE = /^system\.adapter\.[^.]+\.upload$/;
 /** How many IDs the confirmation of `delete_orphan_states` names. */
 const CONFIRM_ID_COUNT = 10;
+/** The instances of the adapters that keep the history of states, whose values `repair_history` changes */
+const REPAIR_HISTORY = /^(history|sql|influxdb)\.\d+$/;
+/** `repair_history` deletes by a limit or shifts at most this many values at once */
+const REPAIR_MAX_VALUES = 10_000;
+/** `repair_history` sends the values in parts of this size */
+const REPAIR_CHUNK = 500;
+/** How long a history adapter may take for one part (ms) */
+const REPAIR_TIMEOUT = 30_000;
+/** `repair_history` shows this many of the first and of the last values it would change */
+const REPAIR_PREVIEW_COUNT = 5;
 /** Maximum length of the installation notes of the administrator. */
 const MAX_INSTALLATION_NOTES = 2000;
 /** URI of the resource with the installation notes. */
@@ -320,6 +332,20 @@ const DEFAULT_START_TIMEOUT = 20;
 const START_LOG_LINES = 10;
 /** A log whose newest line is older than this (ms) gets a hint that it may no longer be written. */
 const STALE_LOG_AGE = 30 * 60_000;
+/** What `storage_usage` measures; "history" makes the history adapters count all their values */
+const STORAGE_SCOPES = ['objects', 'states', 'history'];
+/** How many of the largest `storage_usage` lists by default */
+const STORAGE_TOP = 20;
+/** The instances of the history adapters `storage_usage` asks */
+const STORAGE_HISTORY = /^(history|sql|influxdb)\.\d+$/;
+/** How long a history adapter may count its values (ms): less than MCP clients wait for an answer */
+const HISTORY_STATISTICS_TIMEOUT = 50_000;
+/** The backups of backitup */
+const BACKUP_TYPES = ['iobroker', 'ccu'];
+/** `list_backups` lists at most this many runs, and files per storage and type */
+const BACKUP_LIST_COUNT = 20;
+/** How long backitup may take to list the stored backups (ms); it asks every storage */
+const BACKUP_LIST_TIMEOUT = 50_000;
 /** `searchLogs` of js-controller returns at most this many entries. */
 const SEARCH_LOGS_MAX_ROWS = 5000;
 /** The first js-controller with the host command `searchLogs` (feature `CONTROLLER_SEARCH_LOGS`). */
@@ -2114,7 +2140,7 @@ class McpServer {
                 'runs and is connected; the scripts and scenes that use the ID, its alias target or its ' +
                 'aliases; and the log lines of that time that mention them, with the warnings and errors of ' +
                 'the instances involved. `findings` sums it up. The log reaches back as far as the log file ' +
-                'the host writes now.',
+                'the host writes now, with js-controller 8.0.0 or newer as far as its rotated log files.',
             inputSchema: {
                 id: zod_1.z.string().min(1).describe('State ID, e.g. "hue.0.light.on" or an alias'),
                 time: zod_1.z
@@ -2579,6 +2605,57 @@ class McpServer {
                     return fail(e);
                 }
             });
+            server.registerTool('repair_history', {
+                title: 'Repair the history of a state',
+                annotations: {
+                    readOnlyHint: false,
+                    destructiveHint: true,
+                    idempotentHint: false,
+                    openWorldHint: false,
+                },
+                description: 'Repair the stored history of a state in history, sql or influxdb. action "delete" deletes ' +
+                    'the values between `start` and `end`, with `above` or `below` only those above or below ' +
+                    'a limit (e.g. the spikes of a sensor). action "shift" adds `offset` to the values between ' +
+                    '`start` and `end`, e.g. to fix the jump of a meter reading after a reset or a new meter; ' +
+                    'without `offset` the first value from `start` on continues the last one before it. Values ' +
+                    'logged after `end` are not changed, nor the ones logged later. With dryRun=true nothing is changed and the result ' +
+                    'shows the values it would change. Deleted values cannot be restored. Times are ISO 8601, ' +
+                    'without a time zone in the one of the host.',
+                inputSchema: {
+                    id: zod_1.z.string().min(1).describe('State ID, e.g. "shelly.0.meter.energy"'),
+                    action: zod_1.z.enum(['delete', 'shift']).describe('"delete" values or "shift" them by an offset'),
+                    start: zod_1.z.string().min(1).describe('First moment of the range, e.g. "2026-12-01T00:00"'),
+                    end: zod_1.z.string().optional().describe('Last moment of the range (default: now)'),
+                    above: zod_1.z.number().optional().describe('delete: only the values above this'),
+                    below: zod_1.z.number().optional().describe('delete: only the values below this'),
+                    offset: zod_1.z
+                        .number()
+                        .optional()
+                        .describe('shift: add this to each value (default: so that the jump at `start` disappears)'),
+                    instance: zod_1.z
+                        .string()
+                        .optional()
+                        .describe('History instance, e.g. "sql.0" (default: the one that logs the state)'),
+                    dryRun: zod_1.z.boolean().optional().describe('Only show what would change, change nothing'),
+                },
+            }, async ({ dryRun, ...args }) => {
+                try {
+                    const plan = await this.planHistoryRepair(args);
+                    if (dryRun || !plan.count) {
+                        return ok({ ok: true, data: { ...McpServer.repairPreview(plan), dryRun: !!dryRun } });
+                    }
+                    await confirm(plan.action === 'delete'
+                        ? `Delete ${plan.more ? 'more than ' : ''}${plan.count} value(s) of "${plan.id}" in ${plan.instance} between ` +
+                            `${McpServer.historyTime(plan.start)} and ${McpServer.historyTime(plan.end)}` +
+                            `${plan.filter ? ` (${plan.filter})` : ''}? Deleted values cannot be restored.`
+                        : `Add ${plan.offset} to ${plan.count} value(s) of "${plan.id}" in ${plan.instance} ` +
+                            `between ${McpServer.historyTime(plan.start)} and ${McpServer.historyTime(plan.end)}?`);
+                    return ok({ ok: true, data: await this.applyHistoryRepair(plan) });
+                }
+                catch (e) {
+                    return fail(e);
+                }
+            });
             server.registerTool('delete_orphan_states', {
                 title: 'Delete states without object',
                 annotations: {
@@ -3035,7 +3112,87 @@ class McpServer {
                 return fail(e);
             }
         });
+        server.registerTool('storage_usage', {
+            title: 'Show what fills the databases',
+            annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+            description: 'Show what fills the databases of ioBroker: the objects and the states per adapter instance ' +
+                '(count and size as JSON, by object type) with the largest single objects and states (states ' +
+                'without object are not counted, find_orphan_states finds them), and with ' +
+                'scope "history" per history instance (history, sql, influxdb) the logged states with the most ' +
+                'values and bytes. "history" makes each history adapter count all its stored values, which can ' +
+                'take long on a large database, so it is only checked when named; it needs a history adapter ' +
+                'that answers the message getDpStatistics.',
+            inputSchema: {
+                scope: zod_1.z
+                    .array(zod_1.z.enum(STORAGE_SCOPES))
+                    .optional()
+                    .describe('What to measure (default: "objects" and "states")'),
+                top: zod_1.z
+                    .number()
+                    .int()
+                    .min(1)
+                    .max(100)
+                    .optional()
+                    .describe(`How many of the largest owners, objects, states and logged states (default ${STORAGE_TOP})`),
+            },
+        }, async ({ scope, top }) => {
+            try {
+                return ok({ ok: true, data: await this.storageUsage(scope || [], top ?? STORAGE_TOP) });
+            }
+            catch (e) {
+                return fail(e);
+            }
+        });
+        server.registerTool('list_backups', {
+            title: 'List the backups',
+            annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+            description: 'Show the backups of the backup adapter (backitup): whether a backup runs now and its progress, ' +
+                'the last and the next run of the ioBroker backup and of the Homematic CCU backup, and the last ' +
+                `runs with time, storage, size and error (at most ${BACKUP_LIST_COUNT}). With \`stored\` also ` +
+                'the backup files in the storages (local, NAS, FTP, WebDAV, Dropbox, Google Drive, OneDrive), ' +
+                'newest first; backitup takes a few seconds per storage for that.',
+            inputSchema: {
+                instance: zod_1.z.string().optional().describe('backitup instance (default: the first one)'),
+                stored: zod_1.z.boolean().optional().describe('Also list the backup files in the storages'),
+                storage: zod_1.z
+                    .string()
+                    .optional()
+                    .describe('Only the files of this storage, e.g. "local" or "dropbox" (implies stored)'),
+            },
+        }, async (args) => {
+            try {
+                return ok({ ok: true, data: await this.listBackups(args) });
+            }
+            catch (e) {
+                return fail(e);
+            }
+        });
         if (this.config.allowSetState) {
+            server.registerTool('start_backup', {
+                title: 'Start a backup',
+                annotations: {
+                    readOnlyHint: false,
+                    destructiveHint: false,
+                    idempotentHint: false,
+                    openWorldHint: false,
+                },
+                description: 'Start a backup of the backup adapter (backitup) now: "iobroker" (the installation and, as ' +
+                    'set in backitup, its databases and other data) or "ccu" (a Homematic CCU). It runs for ' +
+                    'minutes in the background, also if its schedule is off, and deletes no older backups; ' +
+                    'list_backups shows whether it runs and its result. A backup that already runs is not ' +
+                    'started again.',
+                inputSchema: {
+                    type: zod_1.z.enum(BACKUP_TYPES).optional().describe('What to back up (default "iobroker")'),
+                    instance: zod_1.z.string().optional().describe('backitup instance (default: the first one)'),
+                },
+            }, async (args) => {
+                try {
+                    return ok({ ok: true, data: await this.startBackup(args) });
+                }
+                catch (e) {
+                    return fail(e);
+                }
+            });
             server.registerTool('clear_notifications', {
                 title: 'Acknowledge notifications',
                 annotations: {
@@ -5089,6 +5246,284 @@ class McpServer {
         }
         const text = (value) => (typeof value === 'string' ? value : JSON.stringify(value));
         return text(actual) === text(expected);
+    }
+    /**
+     * Who an object or state belongs to, for `storage_usage`: the adapter instance ("hue.0", also for
+     * "system.adapter.hue.0.alive"), the host, "script.js", "enum" or the first part of the ID.
+     */
+    static storageOwner(id) {
+        const instance = id.match(/^system\.adapter\.([^.]+\.\d+)(?:\.|$)/)?.[1];
+        if (instance) {
+            return instance;
+        }
+        const host = id.match(/^(system\.host\.[^.]+)/)?.[1];
+        if (host) {
+            return host;
+        }
+        if (id.startsWith('script.js.')) {
+            return 'script.js';
+        }
+        return id.match(/^([^.]+\.\d+)(?:\.|$)/)?.[1] || id.split('.')[0];
+    }
+    /** Count and size per owner, and the largest single entries, of objects or states. */
+    static storageTally(entries, top) {
+        const owners = new Map();
+        const sizes = [];
+        let count = 0;
+        let bytes = 0;
+        for (const [id, value] of entries) {
+            const size = Buffer.byteLength(JSON.stringify(value) ?? '');
+            count++;
+            bytes += size;
+            const owner = McpServer.storageOwner(id);
+            const sum = owners.get(owner) || { count: 0, bytes: 0 };
+            sum.count++;
+            sum.bytes += size;
+            owners.set(owner, sum);
+            sizes.push({ id, bytes: size });
+        }
+        return {
+            count,
+            bytes,
+            owners: owners.size,
+            byOwner: [...owners]
+                .map(([owner, sum]) => ({ owner, ...sum }))
+                .sort((a, b) => b.bytes - a.bytes)
+                .slice(0, top),
+            largest: sizes.sort((a, b) => b.bytes - a.bytes).slice(0, top),
+        };
+    }
+    /**
+     * What fills the databases: objects and states per owner with the largest ones, and the statistics of the
+     * history adapters. A part that fails is named in `failed`, the others are still measured.
+     *
+     * @param scopes what to measure; none: objects and states
+     * @param top how many of the largest to list
+     */
+    async storageUsage(scopes, top) {
+        const wanted = scopes.length ? [...new Set(scopes)] : STORAGE_SCOPES.filter(scope => scope !== 'history');
+        const result = { checked: wanted };
+        const failed = [];
+        const message = (e) => (e instanceof Error ? e.message : String(e));
+        if (wanted.includes('objects')) {
+            try {
+                const list = await this.adapter.getObjectListAsync({ startkey: '', endkey: '香' }, { sorted: true, user: this.user });
+                const byType = {};
+                const objects = [];
+                for (const row of list.rows) {
+                    const obj = row.value;
+                    if (!obj?._id || obj._id.startsWith('_design/')) {
+                        continue;
+                    }
+                    byType[obj.type] = (byType[obj.type] || 0) + 1;
+                    objects.push([obj._id, obj]);
+                }
+                result.objects = { ...McpServer.storageTally(objects, top), byType };
+            }
+            catch (e) {
+                failed.push({ scope: 'objects', error: message(e) });
+            }
+        }
+        if (wanted.includes('states')) {
+            try {
+                const states = await this.adapter.getForeignStatesAsync('*', { user: this.user });
+                result.states = McpServer.storageTally(Object.entries(states || {}).filter(([, state]) => state), top);
+            }
+            catch (e) {
+                failed.push({ scope: 'states', error: message(e) });
+            }
+        }
+        if (wanted.includes('history')) {
+            const view = await this.adapter.getObjectViewAsync('system', 'instance', { startkey: 'system.adapter.', endkey: 'system.adapter.香' }, { user: this.user });
+            const instances = view.rows
+                .map(row => row.value)
+                .filter(obj => obj?.common?.enabled && STORAGE_HISTORY.test(obj._id.replace(/^system\.adapter\./, '')));
+            if (!instances.length) {
+                failed.push({ scope: 'history', error: 'No history adapter (history, sql, influxdb) is enabled' });
+            }
+            else {
+                await this.assertOtherPermission('sendto', 'ask the history adapters for their statistics');
+            }
+            result.history = (await Promise.all(instances.map(async (obj) => {
+                const instance = { id: obj._id.replace(/^system\.adapter\./, ''), obj };
+                try {
+                    return await this.historyStatistics(instance, top);
+                }
+                catch (e) {
+                    failed.push({ scope: 'history', instance: instance.id, error: message(e) });
+                    return null;
+                }
+            }))).filter(Boolean);
+        }
+        return { ...result, ...(failed.length ? { failed } : {}) };
+    }
+    /**
+     * The statistics of a history instance (message `getDpStatistics` of history, sql and influxdb): how many logged
+     * states, values and bytes, and the states with the most of them. sql estimates the bytes, influxdb has none.
+     */
+    async historyStatistics(instance, top) {
+        if (!(await this.answersCommand(instance, 'getDpStatistics'))) {
+            throw new Error(`${instance.id} cannot count its values: it does not answer the message getDpStatistics (an older ` +
+                'version)');
+        }
+        const answer = (await this.adapter.sendToAsync(instance.id, 'getDpStatistics', {}, { timeout: HISTORY_STATISTICS_TIMEOUT, user: this.user }));
+        if (!answer || answer.error || !Array.isArray(answer.result)) {
+            throw new Error(answer?.error || `${instance.id} did not answer getDpStatistics`);
+        }
+        const size = (entry) => {
+            const bytes = entry.bytes ?? entry.estimatedBytes;
+            return typeof bytes === 'number' ? bytes : undefined;
+        };
+        const count = (entry) => (typeof entry.count === 'number' ? entry.count : 0);
+        const bySize = answer.result.some(entry => size(entry) !== undefined);
+        const largest = answer.result
+            .slice()
+            .sort((a, b) => (bySize ? (size(b) ?? 0) - (size(a) ?? 0) : count(b) - count(a)))
+            .slice(0, top)
+            .map(entry => ({
+            id: entry.id,
+            values: entry.count ?? null,
+            ...(size(entry) !== undefined ? { bytes: size(entry) } : {}),
+            from: entry.firstTs ?? null,
+            to: entry.lastTs ?? null,
+            status: entry.status,
+        }));
+        return { instance: instance.id, summary: answer.summary || {}, largest };
+    }
+    /** The backitup instance to use: the given one, or the first one (an enabled one before a disabled one). */
+    async backupInstance(id) {
+        if (id) {
+            const instance = await this.getInstance(id);
+            if (instance.obj.common?.name !== 'backitup') {
+                throw new Error(`"${instance.id}" is not an instance of the backup adapter backitup`);
+            }
+            return instance;
+        }
+        const view = await this.adapter.getObjectViewAsync('system', 'instance', { startkey: 'system.adapter.backitup.', endkey: 'system.adapter.backitup.香' }, { user: this.user });
+        const instances = view.rows
+            .map(row => row.value)
+            .filter(obj => obj?._id && /^system\.adapter\.backitup\.\d+$/.test(obj._id))
+            .sort((a, b) => Number(!!b.common?.enabled) - Number(!!a.common?.enabled));
+        if (!instances.length) {
+            throw new Error('No backup adapter (backitup) is installed');
+        }
+        return { id: instances[0]._id.replace(/^system\.adapter\./, ''), obj: instances[0] };
+    }
+    /**
+     * The backups of backitup: whether one runs, the last and next runs, the history of the runs and, with `stored`
+     * or `storage`, the backup files in the storages (message `list`).
+     */
+    async listBackups(params) {
+        const instance = await this.backupInstance(params.instance);
+        const ns = instance.id;
+        const states = await this.readStates([
+            `system.adapter.${ns}.alive`,
+            `${ns}.output.line`,
+            `${ns}.history.json`,
+            ...BACKUP_TYPES.flatMap(type => [
+                `${ns}.oneClick.${type}`,
+                `${ns}.history.${type}LastTime`,
+                `${ns}.history.${type}Success`,
+                `${ns}.info.${type}NextTime`,
+            ]),
+        ]);
+        const val = (id) => states[id]?.val ?? null;
+        const alive = !!val(`system.adapter.${ns}.alive`);
+        const native = (instance.obj.native || {});
+        const backups = {};
+        for (const type of BACKUP_TYPES) {
+            // the CCU backup only if it is set up
+            if (type === 'ccu' && !native.ccuEnabled) {
+                continue;
+            }
+            backups[type] = {
+                running: val(`${ns}.oneClick.${type}`) === true,
+                lastTime: val(`${ns}.history.${type}LastTime`),
+                lastSuccess: val(`${ns}.history.${type}Success`),
+                nextTime: val(`${ns}.info.${type}NextTime`),
+            };
+        }
+        let runs = [];
+        try {
+            const parsed = JSON.parse(String(states[`${ns}.history.json`]?.val ?? '[]'));
+            runs = Array.isArray(parsed) ? parsed : [];
+        }
+        catch {
+            // no history yet
+        }
+        const result = {
+            instance: ns,
+            enabled: !!instance.obj.common?.enabled,
+            alive,
+            backups,
+            progress: val(`${ns}.output.line`),
+            runs: runs.slice(0, BACKUP_LIST_COUNT).map(run => ({
+                date: run.date,
+                name: run.name,
+                type: run.type,
+                storage: run.storage,
+                size: run.filesizeBytes ?? run.filesize ?? null,
+                ...(run.error && run.error !== 'none' ? { error: run.error } : {}),
+                ...(typeof run.timestamp === 'number' ? { ts: run.timestamp } : {}),
+            })),
+        };
+        if (params.stored || params.storage) {
+            if (!alive) {
+                result.storedError = `${ns} does not run, so it cannot list the stored backups`;
+                return result;
+            }
+            await this.assertOtherPermission('sendto', `ask "${ns}" for its backups`);
+            const answer = (await this.adapter.sendToAsync(ns, 'list', params.storage || null, {
+                timeout: BACKUP_LIST_TIMEOUT,
+                user: this.user,
+            }));
+            if (answer?.error) {
+                result.storedError = typeof answer.error === 'string' ? answer.error : JSON.stringify(answer.error);
+            }
+            const stored = {};
+            for (const [storage, types] of Object.entries(answer?.data || {})) {
+                for (const [type, files] of Object.entries(types || {})) {
+                    if (!Array.isArray(files) || !files.length) {
+                        continue;
+                    }
+                    // the names hold the time, so the newest come first by name
+                    const sorted = files
+                        .slice()
+                        .sort((a, b) => String(b.name || b.path).localeCompare(String(a.name || a.path)));
+                    stored[storage] ||= {};
+                    stored[storage][type] = {
+                        count: files.length,
+                        bytes: files.reduce((sum, file) => sum + (typeof file.size === 'number' ? file.size : 0), 0),
+                        files: sorted.slice(0, BACKUP_LIST_COUNT).map(file => ({
+                            name: file.name,
+                            path: file.path,
+                            size: file.size ?? null,
+                        })),
+                    };
+                }
+            }
+            result.stored = stored;
+        }
+        return result;
+    }
+    /** Start a backup of backitup by its state `oneClick.<type>`, as the button in its tab does. */
+    async startBackup(params) {
+        const instance = await this.backupInstance(params.instance);
+        const type = params.type || 'iobroker';
+        if (type === 'ccu' && !instance.obj.native?.ccuEnabled) {
+            throw new Error(`The backup of a Homematic CCU is not set up in ${instance.id}`);
+        }
+        const id = `${instance.id}.oneClick.${type}`;
+        await this.assertStatesWritable([id]);
+        const states = await this.readStates([`system.adapter.${instance.id}.alive`, id]);
+        if (!states[`system.adapter.${instance.id}.alive`]?.val) {
+            throw new Error(`${instance.id} does not run, so it cannot make a backup`);
+        }
+        if (states[id]?.val === true) {
+            return { started: false, running: true, instance: instance.id, type, reason: 'This backup runs already' };
+        }
+        await this.setState(id, true, false);
+        return { started: true, instance: instance.id, type, state: id, progress: `${instance.id}.output.line` };
     }
     /**
      * The states without object. For a pattern, js-controller returns only the states of existing state objects,
@@ -7216,6 +7651,260 @@ class McpServer {
             throw new Error(`"${instance.id}" did not answer - javascript adapter 10.1.0 or newer is required`);
         }
         return result;
+    }
+    /** A time of the history as ISO 8601 in the time zone of the host, e.g. "2026-12-16T03:00:12+01:00". */
+    static historyTime(ts) {
+        const date = new Date(ts);
+        const pad = (value) => String(Math.trunc(Math.abs(value))).padStart(2, '0');
+        const offset = -date.getTimezoneOffset();
+        return (`${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T` +
+            `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}` +
+            `${offset < 0 ? '-' : '+'}${pad(offset / 60)}:${pad(offset % 60)}`);
+    }
+    /** A time given as ISO 8601 (without a time zone in the one of the host, a day alone at midnight), in ms. */
+    static parseTime(text, name) {
+        const trimmed = text.trim();
+        // JavaScript reads a day alone as UTC, a day with a time as local time
+        const ts = new Date(/^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? `${trimmed}T00:00` : trimmed).getTime();
+        if (isNaN(ts)) {
+            throw new Error(`Invalid ${name} "${text}": expected ISO 8601, e.g. "2026-12-01T00:00"`);
+        }
+        return ts;
+    }
+    /** a + b without the noise of floating point numbers: rounded to the decimals of the two. */
+    static addNumbers(a, b) {
+        const decimals = (value) => (String(value).split('.')[1] || '').length;
+        const digits = Math.min(10, Math.max(decimals(a), decimals(b)));
+        return Math.round((a + b) * 10 ** digits) / 10 ** digits;
+    }
+    /**
+     * The history instance whose values of a state are repaired: the given one, or the one that logs the state.
+     *
+     * @param obj the object of the state
+     * @param instance the instance given in the request
+     */
+    async repairInstance(obj, instance) {
+        if (instance) {
+            const found = await this.getInstance(instance);
+            if (!REPAIR_HISTORY.test(found.id)) {
+                throw new Error(`"${found.id}" is not an instance of history, sql or influxdb`);
+            }
+            return found.id;
+        }
+        const logging = Object.entries(obj.common?.custom || {})
+            .filter(([id, settings]) => REPAIR_HISTORY.test(id) && settings?.enabled)
+            .map(([id]) => id);
+        if (!logging.length) {
+            throw new Error(`No history instance logs "${obj._id}": name the one with its values in \`instance\``);
+        }
+        if (logging.length > 1) {
+            throw new Error(`"${obj._id}" is logged by ${logging.join(', ')}: name one in \`instance\``);
+        }
+        return logging[0];
+    }
+    /** Throw if the history instance does not support a command of `features`, e.g. "update". */
+    async assertHistoryFeature(instance, feature) {
+        let answer = null;
+        try {
+            answer = (await this.adapter.sendToAsync(instance, 'features', {}, { timeout: 10_000, user: this.user }));
+        }
+        catch {
+            // reported below
+        }
+        if (!Array.isArray(answer?.supportedFeatures) || !answer.supportedFeatures.includes(feature)) {
+            throw new Error(`${instance} does not support "${feature}"${answer ? '' : ' (it does not answer the message features)'}`);
+        }
+    }
+    /**
+     * The stored values of a state between start and end (without the values around them that are added for
+     * charts), oldest first; `more` if there are more than {@link REPAIR_MAX_VALUES}.
+     */
+    async readHistoryValues(id, instance, start, end) {
+        const options = {
+            instance,
+            start,
+            end,
+            aggregate: 'none',
+            count: REPAIR_MAX_VALUES + 1,
+            removeBorderValues: true,
+            // not a typed field, but the controller honors it for the ACL checks
+            user: this.user,
+        };
+        const res = await this.adapter.getHistoryAsync(id, options);
+        const values = (res?.result || [])
+            .filter(entry => typeof entry?.ts === 'number' && entry.ts >= start && entry.ts <= end)
+            .sort((a, b) => a.ts - b.ts)
+            .map(entry => ({ ts: entry.ts, val: entry.val }));
+        return { values: values.slice(0, REPAIR_MAX_VALUES), more: values.length > REPAIR_MAX_VALUES };
+    }
+    /** The newest stored number of a state before a time, if any. */
+    async lastHistoryNumberBefore(id, instance, before) {
+        const options = {
+            instance,
+            end: before - 1,
+            aggregate: 'none',
+            count: 10,
+            returnNewestEntries: true,
+            removeBorderValues: true,
+            user: this.user,
+        };
+        const res = await this.adapter.getHistoryAsync(id, options);
+        return (res?.result || [])
+            .filter((entry) => entry?.ts < before && typeof entry.val === 'number')
+            .sort((a, b) => b.ts - a.ts)[0];
+    }
+    /** What `repair_history` would change: the values in the range that are deleted or shifted. */
+    async planHistoryRepair(params) {
+        const id = params.id.trim();
+        const start = McpServer.parseTime(params.start, 'start');
+        const end = params.end ? McpServer.parseTime(params.end, 'end') : Date.now();
+        if (end < start) {
+            throw new Error('`end` is before `start`');
+        }
+        const limited = params.above !== undefined || params.below !== undefined;
+        if (params.action === 'shift' && limited) {
+            throw new Error('`above` and `below` are for the action "delete"');
+        }
+        if (params.action === 'delete' && params.offset !== undefined) {
+            throw new Error('`offset` is for the action "shift"');
+        }
+        const obj = await this.adapter.getForeignObjectAsync(id, { user: this.user });
+        if (!obj) {
+            throw new Error(`Object "${id}" not found`);
+        }
+        const instance = await this.repairInstance(obj, params.instance);
+        await this.assertOtherPermission('sendto', `change the history in "${instance}"`);
+        await this.assertHistoryFeature(instance, params.action === 'shift' ? 'update' : limited ? 'delete' : 'deleteRange');
+        const read = await this.readHistoryValues(id, instance, start, end);
+        const plan = {
+            id,
+            instance,
+            action: params.action,
+            start,
+            end,
+            count: 0,
+            more: read.more,
+            values: read.values,
+        };
+        const tooMany = () => new Error(`More than ${REPAIR_MAX_VALUES} values of "${id}" between ${McpServer.historyTime(start)} and ` +
+            `${McpServer.historyTime(end)}: choose a shorter range`);
+        if (params.action === 'delete') {
+            if (limited) {
+                if (read.more) {
+                    throw tooMany();
+                }
+                const { above, below } = params;
+                plan.values = read.values.filter(entry => typeof entry.val === 'number' &&
+                    ((above !== undefined && entry.val > above) || (below !== undefined && entry.val < below)));
+                plan.filter = [above !== undefined ? `above ${above}` : '', below !== undefined ? `below ${below}` : '']
+                    .filter(Boolean)
+                    .join(' or ');
+            }
+        }
+        else {
+            if (read.more) {
+                throw tooMany();
+            }
+            // nothing to shift in a value without a number (null)
+            plan.values = read.values.filter(entry => entry.val !== null && entry.val !== undefined);
+            const other = plan.values.find(entry => typeof entry.val !== 'number');
+            if (other) {
+                throw new Error(`Only numbers can be shifted, "${id}" has the value ${JSON.stringify(other.val)}`);
+            }
+            if (params.offset !== undefined) {
+                plan.offset = params.offset;
+            }
+            else if (plan.values.length) {
+                const before = await this.lastHistoryNumberBefore(id, instance, start);
+                if (!before) {
+                    throw new Error(`"${id}" has no value before ${McpServer.historyTime(start)} to continue: give \`offset\``);
+                }
+                plan.before = before;
+                plan.offset = McpServer.addNumbers(before.val, -plan.values[0].val);
+            }
+            else {
+                plan.offset = 0;
+            }
+            if (!plan.offset) {
+                plan.values = [];
+            }
+        }
+        plan.count = plan.values.length;
+        return plan;
+    }
+    /** The answer of `repair_history` without changing anything: the range and some of the values. */
+    static repairPreview(plan) {
+        const shown = plan.values.length > 2 * REPAIR_PREVIEW_COUNT
+            ? [...plan.values.slice(0, REPAIR_PREVIEW_COUNT), ...plan.values.slice(-REPAIR_PREVIEW_COUNT)]
+            : plan.values;
+        return {
+            id: plan.id,
+            instance: plan.instance,
+            action: plan.action,
+            start: McpServer.historyTime(plan.start),
+            end: McpServer.historyTime(plan.end),
+            ...(plan.filter ? { filter: plan.filter } : {}),
+            ...(plan.action === 'shift' ? { offset: plan.offset } : {}),
+            ...(plan.before
+                ? {
+                    before: {
+                        ts: plan.before.ts,
+                        time: McpServer.historyTime(plan.before.ts),
+                        value: plan.before.val,
+                    },
+                }
+                : {}),
+            count: plan.count,
+            ...(plan.more ? { more: true } : {}),
+            values: shown.map(entry => ({
+                ts: entry.ts,
+                time: McpServer.historyTime(entry.ts),
+                value: entry.val,
+                ...(plan.action === 'shift'
+                    ? { newValue: McpServer.addNumbers(entry.val, plan.offset || 0) }
+                    : {}),
+            })),
+            ...(shown.length < plan.values.length ? { valuesShown: shown.length } : {}),
+        };
+    }
+    /** Delete or shift the values of the plan, in parts; an error tells how many were done before. */
+    async applyHistoryRepair(plan) {
+        const send = async (command, message) => {
+            const answer = (await this.adapter.sendToAsync(plan.instance, command, message, {
+                timeout: REPAIR_TIMEOUT,
+                user: this.user,
+            }));
+            if (!answer || answer.error || answer.success === false) {
+                const error = answer?.error;
+                throw new Error(`${plan.instance} did not ${command}: ${typeof error === 'string' ? error : error ? JSON.stringify(error) : 'no answer'}`);
+            }
+        };
+        const done = { ...McpServer.repairPreview(plan), values: undefined, valuesShown: undefined };
+        if (plan.action === 'delete' && !plan.filter) {
+            await send('deleteRange', { id: plan.id, start: plan.start, end: plan.end });
+            return { ...done, deleted: plan.count, ...(plan.more ? { deletedMore: true } : {}) };
+        }
+        let count = 0;
+        try {
+            for (let i = 0; i < plan.values.length; i += REPAIR_CHUNK) {
+                const chunk = plan.values.slice(i, i + REPAIR_CHUNK);
+                if (plan.action === 'delete') {
+                    await send('delete', chunk.map(entry => ({ id: plan.id, ts: entry.ts })));
+                }
+                else {
+                    await send('update', chunk.map(entry => ({
+                        id: plan.id,
+                        state: { ts: entry.ts, val: McpServer.addNumbers(entry.val, plan.offset || 0) },
+                    })));
+                }
+                count += chunk.length;
+            }
+        }
+        catch (e) {
+            throw new Error(`${e instanceof Error ? e.message : String(e)} - ${count} of ${plan.count} value(s) were ` +
+                `${plan.action === 'delete' ? 'deleted' : 'changed'} before`);
+        }
+        return { ...done, [plan.action === 'delete' ? 'deleted' : 'changed']: count };
     }
     /** Whether `send_to` may address this instance (by adapter name, instance or `*`). */
     isSendToAllowed(instance) {
