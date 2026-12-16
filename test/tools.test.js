@@ -141,11 +141,14 @@ describe('reading tools', () => {
             assert.match(data.rotatedFiles.hint, /js-controller 8\.0\.0 or newer.*installed: 7\.0\.6/);
             assert.deepEqual(ctx.logSearch.sent, []);
 
-            // a pre-release of 8.0.0 may not know `searchLogs` either
+            // an alpha of 8.0.0 does not know `searchLogs`, it came with 8.0.0-beta.0
             useHost('8.0.0-alpha.5', () => ({ lines: [], truncated: false, files: 1, until: Date.now() }));
             const alpha = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs });
             assert.equal(alpha.rotatedFiles.searched, false);
             assert.deepEqual(ctx.logSearch.sent, []);
+            useHost('8.0.0-beta.1-20261129-0123abc', () => ({ lines: [], truncated: false, files: 1, until: 0 }));
+            const beta = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs });
+            assert.equal(beta.rotatedFiles.searched, true);
         });
 
         it('does not search the rotated files when the current file reaches back to from_ts', async () => {
@@ -252,7 +255,10 @@ describe('reading tools', () => {
             assert.deepEqual(data.logs, []);
             assert.equal(data.rotatedFiles.truncated, true);
             assert.equal(data.rotatedFiles.oldestTs, new Date('2026-06-12T02:00:00.000').getTime());
-            assert.match(data.rotatedFiles.hint, /may be missing/);
+            assert.match(data.rotatedFiles.hint, /are missing/);
+            // searchLogs returns the newest matches: no from_ts or to_ts brings older ones, filters do
+            assert.match(data.rotatedFiles.hint, /only the newest 5000/);
+            assert.match(data.rotatedFiles.hint, /no from_ts or to_ts brings them/);
 
             // enough entries for `limit`: they are the newest of the window, nothing is missing
             // (4 entries of the current file and 1 of searchLogs)
@@ -273,17 +279,63 @@ describe('reading tools', () => {
                 files: 2,
                 until: Date.now(),
             }));
-            const data = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs, limit: 6 });
-            assert.equal(ctx.logSearch.sent[0].maxRows, 2 * 6 + 4);
+            const data = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs, limit: 9 });
+            assert.equal(ctx.logSearch.sent[0].maxRows, 2 * 9 + 4);
+            // the newest 9: the entries logged after the tail was read are real entries, not duplicates
             assert.deepEqual(
-                data.logs.map(entry => entry.ts),
+                data.logs.map(entry => entry.message.split(') ')[1]),
                 [
-                    new Date('2026-06-11T23:15:00.000').getTime(),
-                    new Date('2026-06-12T02:00:00.000').getTime(),
-                    ...ctx.hostLogs.slice(0, 4).map(line => new Date(line.slice(0, 23).replace(' ', 'T')).getTime()),
+                    'Reconnect failed\nError: timeout\n    at socket.js:1:1',
+                    'Connected',
+                    'Init not possible',
+                    'Bridge answered slowly',
+                    'Server listening on port 8081',
+                    'Polling',
+                    'Later 1',
+                    'Later 2',
+                    'Later 3',
                 ],
             );
             assert.equal(data.rotatedFiles.hint, undefined);
+        });
+
+        it('returns the newest lines complete when searchLogs truncates and newer entries came after the tail', async () => {
+            // warnings and errors: 2 in the rotated files, 2 in the tail and 10 logged after the tail was read
+            const after = [...Array(10).keys()].map(n => `2026-06-12 11:47:1${n}.000  - warn: hue.0 (1235) Later ${n}`);
+            const all = [...rotatedLines.slice(0, 2), ...ctx.hostLogs.slice(0, 2), ...after];
+            useHost('8.0.0', message => ({
+                lines: all.slice(-message.maxRows),
+                truncated: all.length > message.maxRows,
+                files: 2,
+                until: Date.now(),
+            }));
+            const data = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs, level: ['warn', 'error'], limit: 3 });
+            assert.equal(ctx.logSearch.sent[0].maxRows, 2 * 3 + 2);
+            assert.equal(data.rotatedFiles.truncated, true);
+            assert.deepEqual(
+                data.logs.map(entry => entry.message),
+                ['hue.0 (1235) Later 7', 'hue.0 (1235) Later 8', 'hue.0 (1235) Later 9'],
+            );
+            assert.equal(data.rotatedFiles.hint, undefined);
+        });
+
+        it('takes the current file from searchLogs when the host still reads the file before the rotation', async () => {
+            // the tail is the file of the day before, searchLogs reads the new one too
+            ctx.hostLogs.splice(0, 4, '2026-06-11 23:59:59.000  - info: hue.0 (1235) Last line of the old file');
+            useHost('8.0.0', () => ({
+                lines: [
+                    '2026-06-11 23:59:59.000  - info: hue.0 (1235) Last line of the old file',
+                    '2026-06-12 00:00:01.000  - info: hue.0 (1235) First line of the new file',
+                ],
+                truncated: false,
+                files: 2,
+                until: Date.now(),
+            }));
+            const data = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs });
+            assert.deepEqual(
+                data.logs.map(entry => entry.message),
+                ['hue.0 (1235) Last line of the old file', 'hue.0 (1235) First line of the new file'],
+            );
         });
 
         it('keeps an entry of the same millisecond as the start of the tail, but not twice', async () => {
@@ -356,6 +408,89 @@ describe('reading tools', () => {
             assert.equal(data.rotatedFiles.searched, false);
             assert.match(data.rotatedFiles.hint, /version could not be read/);
             assert.deepEqual(ctx.logSearch.sent, []);
+        });
+
+        it('searches when the host still reads the file before the rotation and from_ts is after it', async () => {
+            // the tail is the file of the day before: older than from_ts, its newest line old
+            ctx.hostLogs.splice(0, 4, '2026-06-11 23:59:59.000  - info: hue.0 (1235) Last line of the old file');
+            useHost('8.0.0', () => ({
+                lines: ['2026-06-12 08:00:00.000  - info: hue.0 (1235) In the new file'],
+                truncated: false,
+                files: 2,
+                until: Date.now(),
+            }));
+            const data = await callOk(ctx.mcp, 'get_logs', { from_ts: new Date('2026-06-12T06:00:00.000').getTime() });
+            assert.equal(ctx.logSearch.sent.length, 1);
+            assert.deepEqual(
+                data.logs.map(entry => entry.message),
+                ['hue.0 (1235) In the new file'],
+            );
+        });
+
+        it('filters a host locally, so its compact groups are returned from the rotated files too', async () => {
+            ctx.hostLogs.splice(0, 4, '2026-06-12 11:46:39.802  - info: host.testhost (1) In the tail');
+            useHost('8.0.0', () => ({
+                lines: [
+                    '2026-06-11 23:00:00.000  - info: host.testhost.compactgroup0 (2) Compact group',
+                    '2026-06-11 23:00:01.000  - info: hue.0 (1235) Other source',
+                ],
+                truncated: false,
+                files: 2,
+                until: Date.now(),
+            }));
+            const data = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs, adapter: 'host.testhost' });
+            assert.equal(ctx.logSearch.sent[0].source, undefined);
+            assert.equal(ctx.logSearch.sent[0].maxRows, 5000);
+            assert.deepEqual(
+                data.logs.map(entry => entry.source),
+                ['host.testhost.compactgroup0', 'host.testhost'],
+            );
+        });
+
+        it('takes an entry that was still written at the end of the tail only once', async () => {
+            // the tail ends in the middle of a stack trace, searchLogs read it later and has all of it
+            ctx.hostLogs.splice(4, 0, '2026-06-12 11:46:43.000  - error: hue.0 (1235) Crash', 'Error: x');
+            useHost('8.0.0', () => ({
+                lines: [
+                    '2026-06-11 23:00:00.000  - error: hue.0 (1235) Before',
+                    '2026-06-12 11:46:43.000  - error: hue.0 (1235) Crash\nError: x\n    at y (z.js:1:1)',
+                ],
+                truncated: false,
+                files: 2,
+                until: Date.now(),
+            }));
+            const data = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs, level: ['error'], adapter: 'hue.0' });
+            assert.deepEqual(
+                data.logs.map(entry => entry.message.split('\n')[0]),
+                ['hue.0 (1235) Before', 'hue.0 (1235) Crash'],
+            );
+        });
+
+        it('keeps every copy of a line logged several times in the same millisecond', async () => {
+            // 3 copies: 1 in the tail, 2 before it (the tail starts between them)
+            const line = '2026-06-12 11:46:39.802  - error: hm-rpc.0 (1234) Init not possible';
+            useHost('8.0.0', () => ({ lines: [line, line, line], truncated: false, files: 1, until: Date.now() }));
+            const data = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs, level: ['error'] });
+            assert.equal(data.logs.filter(entry => entry.message === 'hm-rpc.0 (1234) Init not possible').length, 3);
+        });
+
+        it('tells when the log files do not reach back to from_ts', async () => {
+            useHost('8.0.0', () => ({ lines: rotatedLines, truncated: false, files: 2, until: Date.now() }));
+            ctx.logSearch.files = [
+                'log/testhost/file1/iobroker.2026-06-11.log.gz',
+                'log/testhost/file1/iobroker.2026-06-12.log',
+                'log/testhost/file1/iobroker-audit.json',
+            ];
+            const threeWeeks = await callOk(ctx.mcp, 'get_logs', {
+                from_ts: new Date('2026-05-22T00:00:00').getTime(),
+            });
+            assert.equal(threeWeeks.rotatedFiles.logsFrom, new Date('2026-06-11T00:00:00').getTime());
+            // the day of the file name, not shifted by the time zone
+            assert.match(threeWeeks.rotatedFiles.hint, /begin on 2026-06-11 .*log\.maxDays/);
+
+            const inside = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs });
+            assert.equal(inside.rotatedFiles.logsFrom, undefined);
+            assert.equal(inside.rotatedFiles.hint, undefined);
         });
 
         it('returns the current file when searchLogs fails', async () => {
