@@ -4754,7 +4754,9 @@ export default class McpServer {
                     rotated.hint =
                         `The log files hold more matching entries than searchLogs returned (the newest ${result.maxRows}), ` +
                         `so entries between from_ts and oldestTs may be missing.${
-                            result.exact
+                            // only without an end of the window are the missing entries the oldest ones of it:
+                            // with to_ts, the entries after it take the places and a later from_ts does not help
+                            result.exact && params.to_ts === undefined
                                 ? ' Use a later from_ts to get them.'
                                 : ' to_ts does not narrow the search, as searchLogs has no end of the window. Filters ' +
                                   'that searchLogs applies itself do: one level and the more severe ones, an instance ' +

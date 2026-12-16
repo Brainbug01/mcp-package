@@ -253,6 +253,10 @@ describe('reading tools', () => {
             assert.equal(data.rotatedFiles.truncated, true);
             assert.equal(data.rotatedFiles.oldestTs, new Date('2026-06-12T02:00:00.000').getTime());
             assert.match(data.rotatedFiles.hint, /may be missing/);
+            // the entries after to_ts take the places: a later from_ts does not help, filters do
+            assert.match(data.rotatedFiles.hint, /the newest 5000/);
+            assert.match(data.rotatedFiles.hint, /to_ts does not narrow the search/);
+            assert.doesNotMatch(data.rotatedFiles.hint, /later from_ts/);
 
             // enough entries for `limit`: they are the newest of the window, nothing is missing
             // (4 entries of the current file and 1 of searchLogs)
