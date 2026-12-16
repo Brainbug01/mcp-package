@@ -4149,17 +4149,18 @@ class McpServer {
         const last = rawList[rawList.length - 1];
         const fileSize = typeof last === 'number' ? last : typeof last === 'string' && /^\d+$/.test(last) ? Number(last) : undefined;
         let logs = filter(tail);
-        // The tail does not reach back to `from_ts`, and it has not enough matching lines to fill `limit`:
-        // the older lines are in the rotated log files
-        // The tail does not reach back to from_ts, or it ends before from_ts: the host may still read the file before
-        // the rotation (the case `logFile.hint` reports), and the window is in the current file
+        // Search the rotated log files if the tail has not enough matching lines to fill `limit` and
+        // - it does not reach back to `from_ts`: the older lines are in the rotated files, or
+        // - it ends on a day before the one of `from_ts`: the host may still read the file before the rotation at
+        //   midnight (the case `logFile.hint` reports), and the window is in the current file. A tail that only ends
+        //   before `from_ts` on the same day means that nothing was logged since, e.g. when a client polls.
         const fromTs = params.from_ts;
         // the first line of the tail, or where the search of the rotated files was complete
         let oldestTs = tail.length ? tail[0].ts : undefined;
         let rotated;
         if (fromTs !== undefined &&
             logs.length < limit &&
-            (newestTs === undefined || tail[0].ts > fromTs || newestTs < fromTs)) {
+            (newestTs === undefined || tail[0].ts > fromTs || newestTs < new Date(fromTs).setHours(0, 0, 0, 0))) {
             const result = await this.searchRotatedLogs(params, fromTs, limit, logs.length, searchIsText);
             rotated = result.info;
             // Both the tail and the search reach up to now. The tail adds to the search only if it is not older than
@@ -4210,6 +4211,10 @@ class McpServer {
         // Return the most recent `limit` matching lines.
         if (logs.length > limit) {
             logs = logs.slice(logs.length - limit);
+            // with the rotated files, the lines returned are complete only from the first one left on
+            if (rotated && oldestTs !== undefined) {
+                oldestTs = Math.max(oldestTs, logs[0].ts);
+            }
         }
         return {
             logs: logs.map(log => ({
