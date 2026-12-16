@@ -172,7 +172,9 @@ describe('reading tools', () => {
             assert.equal(sent.level, 'warn');
             assert.equal(sent.source, 'hm-rpc.0');
             assert.equal(sent.text, 'n');
-            assert.equal(sent.maxRows, 50, 'every filter maps exactly: no more than limit');
+            // every filter maps exactly: limit, plus what is dropped as part of the tail (its 1 match and as many
+            // as limit logged since the tail was read)
+            assert.equal(sent.maxRows, 2 * 50 + 1);
             // from 22:00 of the day before until now, a little more
             const hours = (before - fromTs) / 3_600_000;
             assert.ok(sent.hours >= hours && sent.hours < hours + 0.1, `hours ${sent.hours}`);
@@ -234,7 +236,10 @@ describe('reading tools', () => {
             assert.match(without.json.error, /to_ts needs from_ts/);
             const reversed = await call(ctx.mcp, 'get_logs', { from_ts: tailStart, to_ts: fromTs });
             assert.equal(reversed.isError, true);
-            assert.match(reversed.json.error, /later than from_ts/);
+            assert.match(reversed.json.error, /not be earlier than from_ts/);
+            // a window of one millisecond
+            const instant = await callOk(ctx.mcp, 'get_logs', { from_ts: tailStart, to_ts: tailStart });
+            assert.equal(instant.logs.length, 1);
         });
 
         it('tells when searchLogs returned only the newest entries and older ones of the window are missing', async () => {
@@ -255,6 +260,74 @@ describe('reading tools', () => {
             assert.equal(full.logs.length, 5);
             assert.equal(full.rotatedFiles.truncated, true);
             assert.equal(full.rotatedFiles.hint, undefined);
+        });
+
+        it('asks for enough entries to fill limit when the newest ones belong to the current file', async () => {
+            // what `searchLogs` finds: 3 older entries, the 4 of the tail and 3 logged after the tail was read
+            const after = [1, 2, 3].map(n => `2026-06-12 11:47:0${n}.000  - info: hue.0 (1235) Later ${n}`);
+            const all = [...rotatedLines.slice(0, 3), ...ctx.hostLogs.slice(0, 4), ...after];
+            // like the host: only the newest maxRows
+            useHost('8.0.0', message => ({
+                lines: all.slice(-message.maxRows),
+                truncated: all.length > message.maxRows,
+                files: 2,
+                until: Date.now(),
+            }));
+            const data = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs, limit: 6 });
+            assert.equal(ctx.logSearch.sent[0].maxRows, 2 * 6 + 4);
+            assert.deepEqual(
+                data.logs.map(entry => entry.ts),
+                [
+                    new Date('2026-06-11T23:15:00.000').getTime(),
+                    new Date('2026-06-12T02:00:00.000').getTime(),
+                    ...ctx.hostLogs.slice(0, 4).map(line => new Date(line.slice(0, 23).replace(' ', 'T')).getTime()),
+                ],
+            );
+            assert.equal(data.rotatedFiles.hint, undefined);
+        });
+
+        it('keeps an entry of the same millisecond as the start of the tail, but not twice', async () => {
+            useHost('8.0.0', () => ({
+                lines: [
+                    '2026-06-12 11:46:39.802  - info: hm-rpc.0 (1234) Just before the tail',
+                    '2026-06-12 11:46:39.802  - error: hm-rpc.0 (1234) Init not possible',
+                ],
+                truncated: false,
+                files: 1,
+                until: Date.now(),
+            }));
+            const data = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs, adapter: 'hm-rpc.0' });
+            assert.deepEqual(
+                data.logs.map(entry => entry.message),
+                ['hm-rpc.0 (1234) Just before the tail', 'hm-rpc.0 (1234) Init not possible'],
+            );
+        });
+
+        it('does not attach an entry it cannot parse to the entry before it', async () => {
+            useHost('8.0.0', () => ({
+                lines: [
+                    '2026-06-11 22:10:00.000  - error: hm-rpc.0 (1200) Init not possible',
+                    // the host takes a time without milliseconds as the start of an entry, `get_logs` does not
+                    '2026-06-11 23:00:00  - warn: hue.0 (1235) Without milliseconds',
+                ],
+                truncated: false,
+                files: 1,
+                until: Date.now(),
+            }));
+            const data = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs, to_ts: tailStart - 1 });
+            assert.deepEqual(
+                data.logs.map(entry => entry.message),
+                ['hm-rpc.0 (1200) Init not possible'],
+            );
+        });
+
+        it('does not search when the version of the host cannot be read', async () => {
+            delete ctx.objects['system.host.testhost'].common.installedVersion;
+            ctx.logSearch.answer = () => ({ lines: [], truncated: false, files: 1, until: Date.now() });
+            const data = await callOk(ctx.mcp, 'get_logs', { from_ts: fromTs });
+            assert.equal(data.rotatedFiles.searched, false);
+            assert.match(data.rotatedFiles.hint, /version could not be read/);
+            assert.deepEqual(ctx.logSearch.sent, []);
         });
 
         it('returns the current file when searchLogs fails', async () => {

@@ -4659,8 +4659,8 @@ export default class McpServer {
             if (params.from_ts === undefined) {
                 throw new Error('to_ts needs from_ts: the window has to start somewhere');
             }
-            if (params.to_ts <= params.from_ts) {
-                throw new Error('to_ts must be later than from_ts');
+            if (params.to_ts < params.from_ts) {
+                throw new Error('to_ts must not be earlier than from_ts');
             }
         }
         // `search` is a text (case-insensitive) or a regular expression written as /pattern/flags
@@ -4732,21 +4732,32 @@ export default class McpServer {
         // the older lines are in the rotated log files
         let rotated: Record<string, unknown> | undefined;
         if (params.from_ts !== undefined && logs.length < limit && (!tail.length || tail[0].ts > params.from_ts)) {
-            const result = await this.searchRotatedLogs(params, limit, searchIsText);
+            const result = await this.searchRotatedLogs(params, limit, logs.length, searchIsText);
             rotated = result.info;
             if (result.entries) {
-                // `searchLogs` reads the current file too: take from it only what is older than the tail
+                // `searchLogs` reads the current file too: take from it only what is older than the tail. An entry
+                // of the same millisecond as the first one of the tail may lie before the start of the tail.
                 const tailStart = tail.length ? tail[0].ts : Infinity;
-                logs = filter(result.entries.filter(log => log.ts < tailStart)).concat(logs);
+                const key = (log: LogEntry): string => `${log.level}|${log.message}`;
+                const atTailStart = new Set(tail.filter(log => log.ts === tailStart).map(key));
+                const older = result.entries.filter(
+                    log => log.ts < tailStart || (log.ts === tailStart && !atTailStart.has(key(log))),
+                );
+                logs = filter(older).concat(logs);
                 // `searchLogs` returned only its newest matches. As long as `limit` lines are left in the window,
                 // they are the newest of the window; with fewer, older ones may be missing.
                 const oldestTs = rotated.oldestTs as number | null | undefined;
                 if (rotated.truncated && logs.length < limit && (oldestTs == null || oldestTs > params.from_ts)) {
                     rotated.hint =
-                        'The log files hold more matching entries than searchLogs returns (only the newest ' +
-                        `${SEARCH_LOGS_MAX_ROWS}), so entries between from_ts and oldestTs may be missing. ` +
-                        'to_ts does not narrow the search, as searchLogs has no end of the window: set a level, ' +
-                        'an instance (e.g. "hm-rpc.0") or a plain-text search instead of a regular expression.';
+                        `The log files hold more matching entries than searchLogs returned (the newest ${result.maxRows}), ` +
+                        `so entries between from_ts and oldestTs may be missing.${
+                            result.exact
+                                ? ' Use a later from_ts to get them.'
+                                : ' to_ts does not narrow the search, as searchLogs has no end of the window. Filters ' +
+                                  'that searchLogs applies itself do: one level and the more severe ones, an instance ' +
+                                  '(e.g. "hm-rpc.0") or host instead of an adapter name, and a plain-text search instead ' +
+                                  'of a regular expression.'
+                        }`;
                 }
             }
         }
@@ -4776,14 +4787,16 @@ export default class McpServer {
      *
      * @param params the filters of `get_logs`
      * @param limit how many lines the caller returns
+     * @param tailMatches how many lines of the tail of the current file match already
      * @param searchIsText `search` is a plain text, not a regular expression
      * @returns the entries, or none if the host cannot search, and what the caller should tell about it
      */
     private async searchRotatedLogs(
         params: LogFilter,
         limit: number,
+        tailMatches: number,
         searchIsText: boolean,
-    ): Promise<{ entries?: LogEntry[]; info: Record<string, unknown> }> {
+    ): Promise<{ entries?: LogEntry[]; info: Record<string, unknown>; maxRows?: number; exact?: boolean }> {
         const host = this.adapter.host;
         const hostObj = host
             ? await this.adapter.getForeignObjectAsync(`system.host.${host}`, { user: this.user }).catch(() => null)
@@ -4795,9 +4808,12 @@ export default class McpServer {
                 info: {
                     searched: false,
                     hint:
-                        'The current log file does not reach back to from_ts. Older entries may be in the rotated log ' +
-                        `files, and reading them needs js-controller 8.0.0 or newer on host "${host}" ` +
-                        `(installed: ${version || 'unknown'}).`,
+                        `The current log file does not reach back to from_ts. Older entries may be in the rotated log ` +
+                        `files, and reading them needs js-controller 8.0.0 or newer on host "${host}" ${
+                            version
+                                ? `(installed: ${version}).`
+                                : '(its version could not be read, so the rotated files were not searched).'
+                        }`,
                 },
             };
         }
@@ -4830,9 +4846,13 @@ export default class McpServer {
             }
         }
         // The newest matches come first: with an end of the window or a filter that is applied here, the newest
-        // `limit` matches of `searchLogs` may all be dropped, so ask for as many as possible
-        message.maxRows =
-            exact && params.to_ts === undefined ? Math.min(limit, SEARCH_LOGS_MAX_ROWS) : SEARCH_LOGS_MAX_ROWS;
+        // `limit` matches of `searchLogs` may all be dropped, so ask for as many as possible. Otherwise `limit` is
+        // enough plus what is dropped as part of the tail: the matches of the tail and those logged since it was read.
+        const maxRows =
+            exact && params.to_ts === undefined
+                ? Math.min(2 * limit + tailMatches, SEARCH_LOGS_MAX_ROWS)
+                : SEARCH_LOGS_MAX_ROWS;
+        message.maxRows = maxRows;
 
         let result: any;
         try {
@@ -4862,13 +4882,15 @@ export default class McpServer {
             };
         }
         const lines: unknown[] = Array.isArray(result?.lines) ? result.lines : [];
-        // An entry of several lines (a stack trace) comes as one string joined by \n
-        const entries = this.parseLogLines(lines.flatMap(line => (typeof line === 'string' ? line.split('\n') : [])));
+        // An entry of several lines (a stack trace) comes as one string joined by \n. Parse each string on its own:
+        // the host recognizes the first line of an entry more widely than `parseLogLines` (e.g. without ms), and a
+        // first line not understood here must not be attached to the entry before it.
+        const entries = lines.flatMap(line => (typeof line === 'string' ? this.parseLogLines(line.split('\n')) : []));
         const info: Record<string, unknown> = { searched: true, files: result?.files, truncated: !!result?.truncated };
         if (info.truncated) {
             info.oldestTs = entries.length ? entries[0].ts : null;
         }
-        return { entries, info };
+        return { entries, info, maxRows, exact };
     }
 
     /**
