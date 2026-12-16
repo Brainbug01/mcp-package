@@ -454,6 +454,19 @@ describe('reading tools', () => {
             );
         });
 
+        it('does not search when nothing was logged since from_ts on the day of the last line', async () => {
+            // a client that polls with from_ts after the last line it got
+            const polled = new Date('2026-06-12T11:46:42.001').getTime();
+            const quiet = await callOk(ctx.mcp, 'get_logs', { from_ts: polled });
+            assert.deepEqual(quiet.logs, []);
+            assert.equal(quiet.rotatedFiles, undefined);
+            useHost('8.0.0', () => ({ lines: rotatedLines, truncated: false, files: 2, until: Date.now() }));
+            const data = await callOk(ctx.mcp, 'get_logs', { from_ts: polled });
+            assert.deepEqual(data.logs, []);
+            assert.equal(data.rotatedFiles, undefined);
+            assert.deepEqual(ctx.logSearch.sent, []);
+        });
+
         it('filters a host locally, so its compact groups are returned from the rotated files too', async () => {
             ctx.hostLogs.splice(0, 4, '2026-06-12 11:46:39.802  - info: host.testhost (1) In the tail');
             useHost('8.0.0', () => ({
@@ -3870,6 +3883,32 @@ describe('explain_state', () => {
         ctx.logSearch.files = [`log/testhost/file1/iobroker.${day(now - 86_400_000)}.log`];
         const partial = await callOk(ctx.mcp, 'explain_state', { id: 'hue.0.light.brightness', minutes: 10 });
         assert.match(partial.findings.join('\n'), /log that was read reaches back to .* only/);
+    });
+
+    it('tells from when the log is complete when the limit cuts off the window (#54)', async () => {
+        const { states, objects } = ctx;
+        const old = now - 3 * 86_400_000;
+        states['hue.0.light.brightness'] = { val: 80, ack: true, ts: old, lc: old, from: 'system.adapter.hue.0' };
+        ctx.adapter.getHistoryAsync = () => Promise.reject(new Error('no history adapter'));
+        objects['system.host.testhost'].common.installedVersion = '8.0.0';
+        ctx.hostLogs.splice(0, ctx.hostLogs.length - 2, `${logTime(now - 3_600_000)}  - info: hue.0 (1235) Polling`);
+        // one entry in the window and 4999 after it: with the line of the current file the limit of 5000 drops the
+        // one of the window, so the log is complete only from the first of the later ones on
+        const later = now - 7_200_000;
+        ctx.logSearch.answer = () => ({
+            lines: [
+                `${logTime(old)}  - warn: hue.0 (1235) hue.0.light.brightness not reachable`,
+                ...Array.from({ length: 4999 }, (_, i) => `${logTime(later + i)}  - info: hue.0 (1235) Later`),
+            ],
+            truncated: true,
+            files: 4,
+            until: Date.now(),
+        });
+        const data = await callOk(ctx.mcp, 'explain_state', { id: 'hue.0.light.brightness', minutes: 10 });
+        assert.deepEqual(data.logs, []);
+        const finding = data.findings.join('\n').match(/log that was read reaches back to (\S+) only/);
+        assert.ok(finding, data.findings.join('\n'));
+        assert.equal(Date.parse(finding[1]), Math.floor(later / 1000) * 1000);
     });
 
     it('explains an alias by its target, and refuses what is not a state or not a time', async () => {
