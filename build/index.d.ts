@@ -445,12 +445,21 @@ export default class McpServer {
      * ones. So every filter that it can apply exactly is sent along; the rest is filtered by the caller.
      *
      * @param params the filters of `get_logs`
+     * @param fromTs start of the window (ms)
      * @param limit how many lines the caller returns
      * @param tailMatches how many lines of the tail of the current file match already
      * @param searchIsText `search` is a plain text, not a regular expression
      * @returns the entries, or none if the host cannot search, and what the caller should tell about it
      */
     private searchRotatedLogs;
+    /**
+     * The day of the oldest log file of a host, from the names of the files (`iobroker.2026-12-09.log.gz`).
+     *
+     * @param host name of the host
+     * @returns that day as written in the name and its start in local time, or nothing if the host does not list
+     *          its files
+     */
+    private oldestLogFileDay;
     /**
      * Diagnose whether a network device/service is reachable: an ICMP ping to `host` and, if `port`
      * is given, a TCP connect to that port. Used to investigate adapter connection errors.

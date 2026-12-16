@@ -1,6 +1,6 @@
 {
   "name": "@iobroker/mcp-server",
-  "version": "1.12.1-bb.2",
+  "version": "1.12.1-bb.3",
   "description": "MCP server for ioBroker",
   "author": {
     "name": "ioBroker",
