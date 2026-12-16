@@ -2663,7 +2663,7 @@ export default class McpServer {
                     'runs and is connected; the scripts and scenes that use the ID, its alias target or its ' +
                     'aliases; and the log lines of that time that mention them, with the warnings and errors of ' +
                     'the instances involved. `findings` sums it up. The log reaches back as far as the log file ' +
-                    'the host writes now.',
+                    'the host writes now, with js-controller 8.0.0 or newer as far as its rotated log files.',
                 inputSchema: {
                     id: z.string().min(1).describe('State ID, e.g. "hue.0.light.on" or an alias'),
                     time: z
